@@ -50,6 +50,13 @@ sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/plain" >"$TMP/pla
 sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/late" >"$TMP/late.s"
 diff -q "$TMP/plain.s" "$TMP/late.s" >/dev/null || { echo "avtrace: a null frame changed the trace"; diff -u "$TMP/plain.s" "$TMP/late.s"; exit 1; }
 echo "avtrace: null ok"
+# A null between two pictures must not change the compared trace.
+stub_run 0 2 "$TMP/two" && stub_run 4 2 "$TMP/mid" || { echo "avtrace: stub run failed"; exit 1; }
+sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/two" >"$TMP/two.s"
+sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/mid" >"$TMP/mid.s"
+diff -q "$TMP/two.s" "$TMP/mid.s" >/dev/null || { echo "avtrace: a null frame changed the trace"; diff -u "$TMP/two.s" "$TMP/mid.s"; exit 1; }
+grep -q 'null 0 last' "$TMP/two" && grep -q 'null 1 last' "$TMP/mid" || { echo "avtrace: no null between pictures"; cat "$TMP/two" "$TMP/mid"; exit 1; }
+echo "avtrace: between ok"
 stub_run 2 30 "$TMP/none" || { echo "avtrace: null-only run did not end"; exit 1; }
 grep -q 'null 8' "$TMP/none" && grep -q 'end pics 0' "$TMP/none" || { echo "avtrace: null-only bound"; cat "$TMP/none"; exit 1; }
 echo "avtrace: nodisplay ok"

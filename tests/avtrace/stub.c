@@ -1,4 +1,5 @@
-/* AVTRACE_NULL: 1 null then a picture, 2 nulls only, 3 one picture then nulls. */
+/* AVTRACE_NULL: 1 null then a picture, 2 nulls only, 3 one picture then nulls,
+ * 4 a null between two pictures. */
 #include <libretro.h>
 #include <stdlib.h>
 static retro_environment_t s_env;
@@ -30,7 +31,7 @@ void retro_run(void) {
 		retro_get_system_av_info(&info);
 		s_env(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
 	}
-	if (s_mode == 2 || (s_mode == 1 && n == 1) || (s_mode == 3 && n > 1)) {
+	if (s_mode == 2 || (s_mode == 1 && n == 1) || (s_mode == 3 && n > 1) || (s_mode == 4 && n == 2)) {
 		s_vid(NULL, 0, 0, 0);
 		return;
 	}
