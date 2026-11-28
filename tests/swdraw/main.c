@@ -234,8 +234,13 @@ static unsigned sl_emit_store64(unsigned char* rom, unsigned pc, unsigned base,
  * height less one, which the case may change. */
 static unsigned      s_disp_fbw = 10;
 static unsigned      s_disp_dh  = 447;
+static unsigned      s_disp_dy  = 50;      /* DISPLAY DY */
 static unsigned      s_smode2   = 1;       /* interlaced */
 static unsigned      s_smode1_hi, s_smode1_lo; /* SMODE1, written when set */
+/* SetGsCrt in the reset program when a case asks: v1 is 2, a0 interlace,
+ * a1 mode, a2 field mode. Left clear, the program is the one it was. */
+static unsigned      s_crt_call;
+static unsigned      s_crt_interlace, s_crt_mode, s_crt_field;
 static unsigned      s_display_off;        /* PMODE 0, DISPFB1 and DISPLAY1 left unset */
 static unsigned      s_pmode = 0xFF25u;    /* RC1, alpha FF */
 static unsigned      s_disp_psm;           /* DISPFB1's (and 2's) format */
@@ -2414,6 +2419,38 @@ static void case_step_lines(void)
 	step_close();
 }
 
+/* A shaded triangle on one of the five rasters. Interlaced copies
+ * interlace_fade: SMODE1.CMOD set and SYNCV's front porch odd, SMODE2
+ * INT. Non-interlaced clears that porch bit and SMODE2. PAL is the same
+ * SMODE1 word with CMOD 3, which is the row the CRTC reads as PAL.
+ * Letterbox is the NTSC interlaced case with a short, shifted window. */
+static void crt_display(unsigned interlace, unsigned mode, unsigned field,
+	unsigned dh, unsigned dy)
+{
+	frame_draw(0);
+	s_smode1_hi = 0x7;
+	s_smode1_lo = 0x40834504u;
+	if (mode == 3)
+		s_smode1_lo = 0x40838504u;
+	s_syncv_hi = 0x00C78006u;
+	s_syncv_lo = 0x01A01801u;
+	if (!interlace)
+		s_syncv_lo = 0x01A01800u;
+	s_smode2 = interlace | (field << 1);
+	s_disp_dh = dh;
+	s_disp_dy = dy;
+	s_crt_call = 1;
+	s_crt_interlace = interlace;
+	s_crt_mode = mode;
+	s_crt_field = field;
+}
+
+static void case_crt_ntsc_480i(void) { crt_display(1, 2, 0, 447, 50); }
+static void case_crt_ntsc_240p(void) { crt_display(0, 2, 0, 447, 50); }
+static void case_crt_pal_576i(void)  { crt_display(1, 3, 0, 447, 50); }
+static void case_crt_pal_288p(void)  { crt_display(0, 3, 0, 447, 50); }
+static void case_crt_letterbox(void) { crt_display(1, 2, 0, 383, 114); }
+
 /* The scratchpad mapped with a TLB entry ten vsyncs after the frame is
  * drawn, and 64 words stored through it 40 vsyncs later: the stores reach
  * the scratchpad however the machine got there, a state loaded before the
@@ -3710,6 +3747,11 @@ static const struct { const char* name; void (*build)(void); const char* scale; 
 	{ "step_gradients_2x", case_step_gradients, "2" },
 	{ "step_depth",      case_step_depth,    "1" },
 	{ "step_lines",      case_step_lines,    "1" },
+	{ "crt_ntsc_480i",   case_crt_ntsc_480i, "1" },
+	{ "crt_ntsc_240p",   case_crt_ntsc_240p, "1" },
+	{ "crt_pal_576i",    case_crt_pal_576i,  "1" },
+	{ "crt_pal_288p",    case_crt_pal_288p,  "1" },
+	{ "crt_letterbox",   case_crt_letterbox, "1" },
 };
 
 /* A 4MB image the core's BIOS scan accepts. The reset program turns on a
@@ -3738,7 +3780,41 @@ static int sl_write_bios(const char* path)
 		for (k = 0; k < 4; k++)
 			sl_put32(pk + i * 16 + k * 4, s_qw[i][k]);
 
-	pc = sl_emit(rom, 0, SL_LUI(8, 0xB200));                         /* t0 = GS privileged regs */
+	/* A case that asks for SetGsCrt cannot run it in line. Status.ERL
+	 * is set at reset, so the syscall would restart at 0xBFC00000.
+	 * Clear ERL, leave BEV set, and return from the general vector
+	 * 0xBFC00380 by stepping EPC past the syscall. The program itself
+	 * continues at 0x480, past that vector.
+	 *
+	 * The IOP boots this same image at the same address, so it takes
+	 * the syscall too. Its vector is 0xBFC00180, and the return there
+	 * does not load EPC: it jumps to the next word. Without that, the
+	 * IOP never comes back and the EE never leaves the syscall. */
+	pc = 0;
+	if (s_crt_call)
+	{
+		sl_put32(rom + 0x180, 0x40000000u | (8u << 16) | (14u << 11)); /* mfc0 t0, EPC */
+		sl_put32(rom + 0x184, SL_ADDIU(8, 8, 4));
+		sl_put32(rom + 0x188, SL_MTC0(8, 14));                     /* mtc0 t0, EPC */
+		sl_put32(rom + 0x18C, 0x42000010u);                        /* rfe */
+		sl_put32(rom + 0x190, SL_JR(8));
+		sl_put32(rom + 0x194, 0);
+		sl_put32(rom + 0x380, 0x40000000u | (8u << 16) | (14u << 11)); /* mfc0 t0, EPC */
+		sl_put32(rom + 0x384, SL_ADDIU(8, 8, 4));
+		sl_put32(rom + 0x388, SL_MTC0(8, 14));                     /* mtc0 t0, EPC */
+		sl_put32(rom + 0x38C, 0x42000018u);                        /* eret */
+		pc = sl_emit(rom, 0, SL_B((0x480u - 4u) >> 2));
+		pc = sl_emit(rom, pc, 0);
+		pc = 0x480;
+		pc = sl_emit(rom, pc, SL_LUI(8, 0x7040));                  /* ERL clear, BEV set */
+		pc = sl_emit(rom, pc, SL_MTC0(8, 12));
+		pc = sl_emit(rom, pc, SL_ORI(3, 0, 2));                    /* v1 = SetGsCrt */
+		pc = sl_emit(rom, pc, SL_ORI(4, 0, s_crt_interlace));      /* a0 */
+		pc = sl_emit(rom, pc, SL_ORI(5, 0, s_crt_mode));           /* a1 */
+		pc = sl_emit(rom, pc, SL_ORI(6, 0, s_crt_field));          /* a2 */
+		pc = sl_emit(rom, pc, 0x0000000Cu);                        /* syscall */
+	}
+	pc = sl_emit(rom, pc, SL_LUI(8, 0xB200));                         /* t0 = GS privileged regs */
 	pc = sl_emit_store64(rom, pc, 8, 0x00, 0, s_display_off ? 0 : s_pmode); /* PMODE                */
 	if (s_smode1_hi || s_smode1_lo)
 		pc = sl_emit_store64(rom, pc, 8, 0x10, s_smode1_hi, s_smode1_lo); /* SMODE1             */
@@ -3749,12 +3825,12 @@ static int sl_write_bios(const char* path)
 	{
 		pc = sl_emit_store64(rom, pc, 8, 0x70, 0, (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB1 */
 		pc = sl_emit_store64(rom, pc, 8, 0x80, 2559u | (s_disp_dh << 12), /* DISPLAY1            */
-			636u | (50u << 12) | (3u << 23));
+			636u | (s_disp_dy << 12) | (3u << 23));
 		if (s_circuit2)
 		{
 			pc = sl_emit_store64(rom, pc, 8, 0x90, 0, s_disp2_fbp | (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB2 */
 			pc = sl_emit_store64(rom, pc, 8, 0xA0, 2559u | (s_disp_dh << 12), /* DISPLAY2        */
-				636u | (50u << 12) | (3u << 23));
+				636u | (s_disp_dy << 12) | (3u << 23));
 		}
 	}
 	/* Copy the quadwords: t3 = ROM source, t4 = RAM destination, t6 = words. */

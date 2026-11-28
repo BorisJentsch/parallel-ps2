@@ -3,6 +3,7 @@
 # skips when the core is absent, and holds every run to timeout 300.
 # The trace without "null N" and the last frame hash is expect/<case>.off.txt.
 # Recorded fps is 59.9401. Interlaced cases record frame 640x448.
+# The crt_* cases record today's trace with the option off.
 set -e
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
@@ -69,7 +70,8 @@ if [ ! -f "$CORE" ]; then
 fi
 # pcsx2_crt_native: values disabled and enabled, default disabled.
 timeout 300 $RUN "$TMP/avtrace" --crt-native "$CORE"
-CASES="present scan_field scan_noninterlaced interlace_frame_fade interlace_field_fade frame_low display_large"
+CASES="present scan_field scan_noninterlaced interlace_frame_fade interlace_field_fade frame_low display_large \
+	crt_ntsc_480i crt_ntsc_240p crt_pal_576i crt_pal_288p crt_letterbox"
 for c in $CASES; do
 	timeout 300 $RUN "$TMP/swdraw" --bios "$TMP/$c.bin" "$c" >"$TMP/$c.meta"
 	frames=$(sed -n 's/^frames \(.*\)/\1/p' "$TMP/$c.meta")

@@ -1,0 +1,4 @@
+av0 base 640x448 max 640x512 aspect 1.3333 fps 59.9401 rate 48000
+pic 1 avinfo base 640x448 max 640x512 fps 59.9401 rate 48000
+pic 1 frame 640x384 pitch 2560
+end pics 30
