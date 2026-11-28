@@ -490,6 +490,42 @@ static bool renderer_is(const char* name)
 	return !strcmp(setting_renderer, name);
 }
 
+/* Each option write runs only when that option itself changed, so
+ * turning this one off has to put the four fields back. Software (SW)
+ * with it on is weave, screen offsets, no anti-blur, native scale. */
+static bool crt_native_preset(void)
+{
+	GSInterlaceMode interlace;
+	bool offsets, antiblur, on;
+	float upscale;
+
+	on = setting_crt_native && is_software_sw_setting(setting_renderer);
+	if (on)
+	{
+		interlace = GS_INTERLACE_WEAVE_TFF;
+		offsets = true;
+		antiblur = false;
+		upscale = 1.0f;
+	}
+	else
+	{
+		interlace = (GSInterlaceMode)setting_deinterlace_mode;
+		offsets = setting_pcrtc_screen_offsets;
+		antiblur = setting_pcrtc_antiblur;
+		upscale = (float)setting_upscale_multiplier;
+	}
+	if (s_option_config.GS.InterlaceMode == interlace &&
+		s_option_config.GS.PCRTCOffsets == offsets &&
+		s_option_config.GS.PCRTCAntiBlur == antiblur &&
+		s_option_config.GS.UpscaleMultiplier == upscale)
+		return false;
+	s_option_config.GS.InterlaceMode = interlace;
+	s_option_config.GS.PCRTCOffsets = offsets;
+	s_option_config.GS.PCRTCAntiBlur = antiblur;
+	s_option_config.GS.UpscaleMultiplier = upscale;
+	return true;
+}
+
 /* The HDD image: DEV9hdd.chd or DEV9hdd.vhd when the user put one there
  * (a CHD's writes go to DEV9hdd.chd.overlay beside it), else
  * DEV9hdd.raw, created lazily so the option works without any file
@@ -1676,6 +1712,9 @@ static void check_variables(bool first_run)
 				pad_settings[i].analog_combo = 0;
 		}
 	}
+
+	if (crt_native_preset())
+		updated = true;
 
 	update_option_visibility();
 

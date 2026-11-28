@@ -4,6 +4,9 @@
 # The trace without "null N" and the last frame hash is expect/<case>.off.txt.
 # Recorded fps is 59.9401. Interlaced cases record frame 640x448.
 # The crt_* cases record today's trace with the option off.
+# expect/<case>.on.txt is the same run with pcsx2_crt_native=enabled.
+# Frame sizes there are the mode table: 640x448, 640x224, 640x512, 640x256.
+# crt_letterbox is 640x448. Bars and weave are checked on that run.
 set -e
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
@@ -94,6 +97,35 @@ for c in $CASES; do
 		exit 1
 	fi
 	echo "avtrace: $c ok"
+done
+# The option on. Frame sizes are the mode table. Bars and weave are
+# named on stderr when they fail; the trace is still compared.
+for c in $CASES; do
+	frames=$(sed -n 's/^frames \(.*\)/\1/p' "$TMP/$c.meta")
+	d=$(mktemp -d -p "$TMP")
+	on=pcsx2_crt_native=enabled
+	case $c in
+		crt_letterbox) on="$on;avtrace_check=bars" ;;
+		interlace_frame_fade|interlace_field_fade) on="$on;avtrace_check=weave" ;;
+	esac
+	[ "$c" = display_large ] && on="pcsx2_deinterlace_mode=Off;$on"
+	rc=0
+	timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/$c.bin" "$frames" "$on" >"$TMP/$c.on.trace" 2>"$TMP/$c.on.err" || rc=$?
+	sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/$c.on.trace" >"$TMP/$c.on.got"
+	if [ "$rc" -ne 0 ]; then
+		echo "avtrace: $c on: run failed"
+		if ! grep -E '^avtrace: (bars|weave|check):' "$TMP/$c.on.err"; then
+			cat "$TMP/$c.on.err" "$TMP/$c.on.trace"
+		fi
+	fi
+	if ! diff -u "$DIR/expect/$c.on.txt" "$TMP/$c.on.got"; then
+		echo "avtrace: $c: trace differs from expect/$c.on.txt"
+		rc=1
+	fi
+	if [ "$rc" -ne 0 ]; then
+		exit 1
+	fi
+	echo "avtrace: $c on ok"
 done
 # 16/9 prints as 1.7778. These images' first announce is system av info.
 frames=$(sed -n 's/^frames \(.*\)/\1/p' "$TMP/present.meta")

@@ -36,6 +36,10 @@ static unsigned s_run, s_shown, s_nulls;
 static unsigned long s_hash;
 static char s_last_frame[128], s_last_geom[128], s_last_av[128];
 static char s_early[8][160];
+/* 0 none, 1 bars, 2 weave. The previous picture, packed, for the weave. */
+static int s_check, s_check_fail, s_have_prev, s_weave_parity;
+static unsigned s_prev_w, s_prev_h;
+static unsigned char s_prev[640 * 512 * 4];
 /* POSIX dlsym returns an object pointer; copy it as tests/swdraw/main.c does. */
 static av_fn_t av_sym(AV_HANDLE h, const char* name) {
 #ifdef _WIN32
@@ -165,6 +169,120 @@ static void av_emit(char* last, int* got, const char* payload) {
 		fflush(stdout);
 	}
 }
+static int av_row_solid(const unsigned char* row, unsigned n, unsigned* colour)
+{
+	unsigned i, c, p;
+	if (!n)
+		return 0;
+	c = (unsigned)row[0] | ((unsigned)row[1] << 8) |
+		((unsigned)row[2] << 16) | ((unsigned)row[3] << 24);
+	for (i = 1; i < n; i++) {
+		const unsigned char* px = row + i * 4u;
+		p = (unsigned)px[0] | ((unsigned)px[1] << 8) |
+			((unsigned)px[2] << 16) | ((unsigned)px[3] << 24);
+		if (p != c)
+			return 0;
+	}
+	*colour = c;
+	return 1;
+}
+static int av_keep(const unsigned char* d, unsigned w, unsigned h, size_t pitch)
+{
+	unsigned y;
+	if (w > 640u || h > 512u || pitch < (size_t)w * 4u)
+		return 0;
+	for (y = 0; y < h; y++)
+		memcpy(s_prev + (size_t)y * w * 4u, d + (size_t)y * pitch, (size_t)w * 4u);
+	s_prev_w = w;
+	s_prev_h = h;
+	s_have_prev = 1;
+	return 1;
+}
+/* crt_letterbox: a 384-line window, 64 lines down the 448-line frame.
+ * DY is 114; an unshifted NTSC window uses 50. */
+static void av_bars(const unsigned char* d, unsigned w, unsigned h, size_t pitch)
+{
+	unsigned colour, rowc, y, window;
+	const unsigned char* row;
+	if (s_check_fail)
+		return;
+	if (w != 640u || h != 448u || pitch < (size_t)w * 4u) {
+		fprintf(stderr, "avtrace: bars: frame is %ux%u, expected 640x448\n", w, h);
+		s_check_fail = 1;
+		return;
+	}
+	if (!av_row_solid(d, w, &colour)) {
+		fprintf(stderr, "avtrace: bars: row 0 outside the window is not one colour\n");
+		s_check_fail = 1;
+		return;
+	}
+	for (y = 1; y < 64u; y++) {
+		row = d + (size_t)y * pitch;
+		if (!av_row_solid(row, w, &rowc) || rowc != colour) {
+			fprintf(stderr, "avtrace: bars: row %u outside the window is not one colour\n", y);
+			s_check_fail = 1;
+			return;
+		}
+	}
+	window = 0;
+	for (y = 64u; y < h; y++) {
+		row = d + (size_t)y * pitch;
+		if (!av_row_solid(row, w, &rowc) || rowc != colour)
+			window = 1;
+	}
+	if (!window) {
+		fprintf(stderr, "avtrace: bars: the window is the bar colour\n");
+		s_check_fail = 1;
+	}
+}
+/* From the third picture: differing rows share one parity, and it alternates. */
+static void av_weave(const unsigned char* d, unsigned w, unsigned h, size_t pitch)
+{
+	unsigned y;
+	int even, odd, parity;
+	if (s_check_fail)
+		return;
+	if (w == 0 || h == 0 || w > 640u || h > 512u || pitch < (size_t)w * 4u) {
+		fprintf(stderr, "avtrace: weave: frame is %ux%u\n", w, h);
+		s_check_fail = 1;
+		return;
+	}
+	if (!s_have_prev || s_prev_w != w || s_prev_h != h || s_shown < 3u) {
+		if (!av_keep(d, w, h, pitch)) {
+			fprintf(stderr, "avtrace: weave: frame is %ux%u\n", w, h);
+			s_check_fail = 1;
+		}
+		return;
+	}
+	even = 0;
+	odd = 0;
+	for (y = 0; y < h; y++) {
+		if (memcmp(s_prev + (size_t)y * w * 4u, d + (size_t)y * pitch, (size_t)w * 4u) != 0) {
+			if (y & 1u)
+				odd = 1;
+			else
+				even = 1;
+		}
+	}
+	if (even && odd) {
+		fprintf(stderr, "avtrace: weave: rows of both parities changed on picture %u\n", s_shown);
+		s_check_fail = 1;
+	} else if (!even && !odd) {
+		fprintf(stderr, "avtrace: weave: no row changed on picture %u\n", s_shown);
+		s_check_fail = 1;
+	} else {
+		parity = odd ? 1 : 0;
+		if (s_weave_parity >= 0 && parity == s_weave_parity) {
+			fprintf(stderr, "avtrace: weave: parity %d repeated on picture %u\n", parity, s_shown);
+			s_check_fail = 1;
+		}
+		s_weave_parity = parity;
+	}
+	if (!av_keep(d, w, h, pitch)) {
+		fprintf(stderr, "avtrace: weave: frame is %ux%u\n", w, h);
+		s_check_fail = 1;
+	}
+}
 /* FNV-1a of the last non-null frame, the mix tests/swdraw/main.c uses. */
 static void av_video(const void* d, unsigned w, unsigned h, size_t p) {
 	char payload[128];
@@ -182,6 +300,10 @@ static void av_video(const void* d, unsigned w, unsigned h, size_t p) {
 			s_hash = ((s_hash ^ row[x]) * 16777619UL) & 0xffffffffUL;
 	sprintf(payload, "frame %ux%u pitch %lu", w, h, (unsigned long)p);
 	av_emit(s_last_frame, &s_got_frame, payload);
+	if (s_check == 1)
+		av_bars((const unsigned char*)d, w, h, p);
+	else if (s_check == 2)
+		av_weave((const unsigned char*)d, w, h, p);
 }
 static void av_audio(int16_t l, int16_t r) { (void)l; (void)r; }
 static size_t av_audio_batch(const int16_t* d, size_t f) { (void)d; return f; }
@@ -354,6 +476,18 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "avtrace: bad frames, options or scratch path\n");
 		return 1;
 	}
+	s_weave_parity = -1;
+	if (av_opt("avtrace_check")) {
+		const char* chk = av_opt("avtrace_check");
+		if (!strcmp(chk, "bars"))
+			s_check = 1;
+		else if (!strcmp(chk, "weave"))
+			s_check = 2;
+		else {
+			fprintf(stderr, "avtrace: check is %s, expected bars or weave\n", chk);
+			return 1;
+		}
+	}
 	strcpy(s_system_dir, argv[2]);
 	s_bios_name = av_base(argv[3]);
 	if (!s_bios_name[0] || !av_mkdirs(bios_path, sizeof(bios_path)) || !av_copy(argv[3], bios_path)) {
@@ -417,5 +551,7 @@ int main(int argc, char** argv) {
 	fflush(stdout);
 	unload_game();
 	deinit_fn();
+	if (s_check_fail)
+		failed = 1;
 	return failed;
 }
