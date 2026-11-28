@@ -2000,7 +2000,9 @@ void retro_reset(void)
 	cpu_thread_pause();
 	vm_reset();
 	/* The frame and the audio the EE had ready are the old machine's.
-	 * The next retro_run starts the new one. */
+	 * The next retro_run starts the new one. The rate announce waits
+	 * for the frame gate, as it does on a load. */
+	s_crt_av_held = false;
 	mtgs_pending.pending = 0;
 	audio_queue_discard();
 }
@@ -3073,7 +3075,10 @@ static void update_av_info(void)
 
 	if (setting_crt_native && gsVideoMode == GS_VIDEOMODE_UNINITIALIZED && !s_crt_av_held)
 	{
+		/* The call after this hold is a first announce. A later load
+		 * must not be dropped because it matches the previous rate. */
 		s_crt_av_held = true;
+		have_last = false;
 		return;
 	}
 

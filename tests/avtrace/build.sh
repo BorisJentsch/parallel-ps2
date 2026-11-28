@@ -128,6 +128,24 @@ for c in $CASES; do
 	fi
 	echo "avtrace: $c on ok"
 done
+# A second load in this process must announce the emulated rate again.
+d=$(mktemp -d -p "$TMP")
+if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/crt_ntsc_240p.bin" 4 \
+	'pcsx2_crt_native=enabled;avtrace_reload=1' >"$TMP/reload.trace" 2>"$TMP/reload.err"; then
+	echo "avtrace: reload: run failed"
+	cat "$TMP/reload.err"
+	exit 1
+fi
+echo "avtrace: reload ok"
+# A reset must announce the emulated rate, not the boot rate.
+d=$(mktemp -d -p "$TMP")
+if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/crt_ntsc_240p.bin" 4 \
+	'pcsx2_crt_native=enabled;avtrace_reset=1' >"$TMP/reset.trace" 2>"$TMP/reset.err"; then
+	echo "avtrace: reset: run failed"
+	cat "$TMP/reset.err"
+	exit 1
+fi
+echo "avtrace: reset ok"
 # 16/9 prints as 1.7778. These images' first announce is system av info.
 frames=$(sed -n 's/^frames \(.*\)/\1/p' "$TMP/present.meta")
 d=$(mktemp -d -p "$TMP")

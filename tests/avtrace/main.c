@@ -38,6 +38,9 @@ static char s_last_frame[128], s_last_geom[128], s_last_av[128];
 static char s_early[8][160];
 /* 0 none, 1 bars, 2 weave. The previous picture, packed, for the weave. */
 static int s_check, s_check_fail, s_have_prev, s_weave_parity;
+/* Second load in this process: the emulated rate must be announced again.
+ * After a reset, that announce is the emulated rate, not the boot rate. */
+static int s_reload, s_do_reset, s_saw_emulated, s_saw_boot;
 static unsigned s_prev_w, s_prev_h;
 static unsigned char s_prev[640 * 512 * 4];
 /* POSIX dlsym returns an object pointer; copy it as tests/swdraw/main.c does. */
@@ -350,6 +353,10 @@ static bool av_environment(unsigned cmd, void* data) {
 					info->geometry.base_width, info->geometry.base_height,
 					info->geometry.max_width, info->geometry.max_height,
 					info->timing.fps, rate);
+				if (strstr(payload, "fps 59.8300"))
+					s_saw_emulated = 1;
+				if (strstr(payload, "fps 59.9400"))
+					s_saw_boot = 1;
 				av_emit(s_last_av, &s_got_av, payload);
 				return true;
 			}
@@ -458,7 +465,7 @@ int main(int argc, char** argv) {
 	av_set_audio_batch_t* set_audio_batch;
 	av_set_input_poll_t* set_poll;
 	av_set_input_state_t* set_input;
-	av_simple_t *init_fn, *deinit_fn, *unload_game, *run;
+	av_simple_t *init_fn, *deinit_fn, *unload_game, *run, *reset_fn;
 	av_load_game_t* load_game;
 	av_get_av_info_t* get_av;
 	struct retro_system_av_info info;
@@ -477,6 +484,10 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	s_weave_parity = -1;
+	if (av_opt("avtrace_reload"))
+		s_reload = 1;
+	if (av_opt("avtrace_reset"))
+		s_do_reset = 1;
 	if (av_opt("avtrace_check")) {
 		const char* chk = av_opt("avtrace_check");
 		if (!strcmp(chk, "bars"))
@@ -507,10 +518,12 @@ int main(int argc, char** argv) {
 	set_input = (av_set_input_state_t*)av_sym(h, "retro_set_input_state");
 	init_fn = (av_simple_t*)av_sym(h, "retro_init"); deinit_fn = (av_simple_t*)av_sym(h, "retro_deinit");
 	unload_game = (av_simple_t*)av_sym(h, "retro_unload_game"); run = (av_simple_t*)av_sym(h, "retro_run");
+	reset_fn = (av_simple_t*)av_sym(h, "retro_reset");
 	load_game = (av_load_game_t*)av_sym(h, "retro_load_game");
 	get_av = (av_get_av_info_t*)av_sym(h, "retro_get_system_av_info");
 	if (!set_environment || !set_video || !set_audio || !set_audio_batch || !set_poll ||
-		!set_input || !init_fn || !deinit_fn || !unload_game || !run || !load_game || !get_av) {
+		!set_input || !init_fn || !deinit_fn || !unload_game || !run || !load_game || !get_av ||
+		(s_do_reset && !reset_fn)) {
 		fprintf(stderr, "avtrace: core is missing a libretro export\n");
 		return 2;
 	}
@@ -549,6 +562,80 @@ int main(int argc, char** argv) {
 	}
 	printf("end pics %u null %u last %08lx\n", s_shown, s_nulls, s_hash);
 	fflush(stdout);
+	if (s_do_reset) {
+		unsigned target;
+		if (!s_saw_emulated) {
+			fprintf(stderr, "avtrace: reset: first load did not announce fps 59.8300\n");
+			failed = 1;
+		}
+		s_saw_emulated = 0;
+		s_saw_boot = 0;
+		reset_fn();
+		target = s_shown + 4;
+		while (s_shown < target && !s_saw_emulated) {
+			unsigned before, tries;
+			before = s_shown;
+			s_run = before + 1;
+			for (tries = 0; tries < 8 && s_shown == before; tries++)
+				run();
+			if (s_shown != before)
+				continue;
+			fprintf(stderr, "avtrace: reset: picture %u did not arrive\n", s_run);
+			break;
+		}
+		if (s_saw_boot) {
+			fprintf(stderr, "avtrace: reset: announced fps 59.9400\n");
+			failed = 1;
+		}
+		if (!s_saw_emulated) {
+			fprintf(stderr, "avtrace: reset: did not announce fps 59.8300\n");
+			failed = 1;
+		}
+	}
+	if (s_reload) {
+		if (!s_saw_emulated) {
+			fprintf(stderr, "avtrace: reload: first load did not announce fps 59.8300\n");
+			unload_game();
+			deinit_fn();
+			return 1;
+		}
+		unload_game();
+		s_got_frame = 0;
+		s_got_geom = 0;
+		s_got_av = 0;
+		s_nearly = 0;
+		s_av0_done = 0;
+		s_shown = 0;
+		s_nulls = 0;
+		s_saw_emulated = 0;
+		s_last_frame[0] = 0;
+		s_last_geom[0] = 0;
+		s_last_av[0] = 0;
+		if (!load_game(NULL)) {
+			fprintf(stderr, "avtrace: reload: retro_load_game failed\n");
+			deinit_fn();
+			return 1;
+		}
+		get_av(&info);
+		s_av0_done = 1;
+		while (s_shown < frames && !s_saw_emulated) {
+			unsigned before, tries;
+			before = s_shown;
+			s_run = before + 1;
+			for (tries = 0; tries < 8 && s_shown == before; tries++)
+				run();
+			if (s_shown != before)
+				continue;
+			if (before == 0)
+				break;
+			fprintf(stderr, "avtrace: reload: picture %u did not arrive\n", s_run);
+			break;
+		}
+		if (!s_saw_emulated) {
+			fprintf(stderr, "avtrace: reload: second load did not announce fps 59.8300\n");
+			failed = 1;
+		}
+	}
 	unload_game();
 	deinit_fn();
 	if (s_check_fail)
