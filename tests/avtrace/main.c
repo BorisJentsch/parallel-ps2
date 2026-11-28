@@ -1,0 +1,387 @@
+/* avtrace: what the core tells the frontend on each retro_run.
+ * avtrace <core> <scratch> <bios> <frames> [key=value;...]
+ * Software (SW), fast boot disabled, unless key=value overrides one.
+ * Run numbers count from 1. A report during load is run 0, printed after av0. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <libretro.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <direct.h>
+#define AV_HANDLE HMODULE
+#define av_dlopen(p) LoadLibraryA(p)
+#define av_mkdir(p) _mkdir(p)
+#else
+#include <dlfcn.h>
+#include <sys/stat.h>
+#define AV_HANDLE void*
+#define av_dlopen(p) dlopen((p), RTLD_NOW | RTLD_LOCAL)
+#define av_mkdir(p) mkdir((p), 0755)
+#endif
+typedef void (*av_fn_t)(void);
+typedef void av_set_environment_t(retro_environment_t);
+typedef void av_set_video_t(retro_video_refresh_t);
+typedef void av_set_audio_t(retro_audio_sample_t);
+typedef void av_set_audio_batch_t(retro_audio_sample_batch_t);
+typedef void av_set_input_poll_t(retro_input_poll_t);
+typedef void av_set_input_state_t(retro_input_state_t);
+typedef void av_simple_t(void);
+typedef bool av_load_game_t(const struct retro_game_info*);
+typedef void av_get_av_info_t(struct retro_system_av_info*);
+static char s_system_dir[1024];
+static const char* s_bios_name;
+static char s_optbuf[1024];
+static const char* s_keys[16];
+static const char* s_vals[16];
+static int s_nopts;
+static unsigned s_run;
+static char s_last_frame[128];
+static char s_last_geom[128];
+static char s_last_av[128];
+static int s_got_frame, s_got_geom, s_got_av;
+static char s_early[8][160];
+static int s_nearly;
+static int s_av0_done;
+static unsigned s_shown, s_nulls;
+static unsigned long s_hash;
+/* GetProcAddress already returns a function pointer; POSIX dlsym returns
+ * an object pointer, copied across as tests/swdraw/main.c does. */
+static av_fn_t av_sym(AV_HANDLE h, const char* name)
+{
+#ifdef _WIN32
+	return (av_fn_t)GetProcAddress(h, name);
+#else
+	void* obj = dlsym(h, name);
+	av_fn_t fn = 0;
+	memcpy(&fn, &obj, sizeof(fn));
+	return fn;
+#endif
+}
+static const char* av_base(const char* path)
+{
+	const char* s = path;
+	const char* p;
+	for (p = path; *p; p++)
+		if (*p == '/' || *p == '\\')
+			s = p + 1;
+	return s;
+}
+static int av_copy(const char* src, const char* dst)
+{
+	FILE* in = fopen(src, "rb");
+	FILE* out;
+	char buf[4096];
+	size_t n;
+	int bad = 0;
+	if (!in)
+		return 0;
+	out = fopen(dst, "wb");
+	if (!out)
+	{
+		fclose(in);
+		return 0;
+	}
+	while (!bad && (n = fread(buf, 1, sizeof(buf), in)) > 0)
+		bad = fwrite(buf, 1, n, out) != n;
+	bad = bad || ferror(in) || fclose(out) != 0;
+	fclose(in);
+	return !bad;
+}
+static int av_join(char* dst, size_t cap, const char* a, const char* b)
+{
+	size_t na = strlen(a), nb = strlen(b);
+	if (na + 1 + nb + 1 > cap)
+		return 0;
+	memcpy(dst, a, na);
+	dst[na] = '/';
+	memcpy(dst + na + 1, b, nb + 1);
+	return 1;
+}
+static int av_mkdirs(char* bios_path, size_t bios_path_cap)
+{
+	char dir[1100], biosdir[1100];
+	if (!av_join(dir, sizeof(dir), s_system_dir, "pcsx2"))
+		return 0;
+	av_mkdir(dir);
+	if (!av_join(biosdir, sizeof(biosdir), dir, "bios"))
+		return 0;
+	av_mkdir(biosdir);
+	return av_join(bios_path, bios_path_cap, biosdir, s_bios_name);
+}
+static int av_frames_arg(const char* s, unsigned* out)
+{
+	unsigned n = 0;
+	if (!*s)
+		return 0;
+	while (*s)
+	{
+		if (*s < '0' || *s > '9' || n > 100000u)
+			return 0;
+		n = n * 10u + (unsigned)(*s - '0');
+		s++;
+	}
+	if (!n)
+		return 0;
+	*out = n;
+	return 1;
+}
+static int av_parse_opts(const char* s)
+{
+	char* p;
+	if (strlen(s) >= sizeof(s_optbuf))
+		return 0;
+	strcpy(s_optbuf, s);
+	p = s_optbuf;
+	while (*p)
+	{
+		char* semi = strchr(p, ';');
+		char* eq;
+		if (s_nopts >= 16)
+			return 0;
+		if (semi)
+			*semi = 0;
+		eq = strchr(p, '=');
+		if (!eq || eq == p || !eq[1])
+			return 0;
+		*eq = 0;
+		s_keys[s_nopts] = p;
+		s_vals[s_nopts] = eq + 1;
+		s_nopts++;
+		if (!semi)
+			break;
+		p = semi + 1;
+	}
+	return 1;
+}
+static const char* av_opt(const char* key)
+{
+	int i;
+	for (i = 0; i < s_nopts; i++)
+		if (!strcmp(s_keys[i], key))
+			return s_vals[i];
+	if (!strcmp(key, "pcsx2_bios"))
+		return s_bios_name;
+	if (!strcmp(key, "pcsx2_renderer"))
+		return "Software (SW)";
+	if (!strcmp(key, "pcsx2_fastboot"))
+		return "disabled";
+	return NULL;
+}
+static void av_log(enum retro_log_level level, const char* fmt, ...)
+{
+	va_list ap;
+	if (level < RETRO_LOG_ERROR)
+		return;
+	va_start(ap, fmt);
+	fprintf(stderr, "avtrace: core: ");
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+}
+/* Whole numbers stay whole, so 48000 is not 48000.0000. */
+static void av_rate(char* dst, double rate)
+{
+	if (rate >= 0.0 && rate < 4294967295.0 && rate == (double)(unsigned long)rate)
+		sprintf(dst, "%lu", (unsigned long)rate);
+	else
+		sprintf(dst, "%.4f", rate);
+}
+/* One line when this kind of report differs from the previous one.
+ * The first is kept even when it repeats av0: the frontend was told again. */
+static void av_emit(char* last, int* got, const char* payload)
+{
+	char line[160];
+	if (*got && !strcmp(last, payload))
+		return;
+	if (strlen(payload) >= sizeof(s_last_frame))
+		return;
+	*got = 1;
+	strcpy(last, payload);
+	sprintf(line, "run %u %s", s_run, payload);
+	if (!s_av0_done && s_nearly < 8)
+		strcpy(s_early[s_nearly++], line);
+	else if (s_av0_done)
+	{
+		printf("%s\n", line);
+		fflush(stdout);
+	}
+}
+/* FNV-1a of the last non-null frame, the mix tests/swdraw/main.c uses. */
+static void av_video(const void* d, unsigned w, unsigned h, size_t p)
+{
+	char payload[128];
+	const unsigned char* row;
+	unsigned y, x;
+	if (!d)
+	{
+		s_nulls++;
+		return;
+	}
+	s_shown++;
+	row = (const unsigned char*)d;
+	s_hash = 2166136261UL;
+	for (y = 0; y < h; y++, row += p)
+		for (x = 0; x < w * 4u; x++)
+			s_hash = ((s_hash ^ row[x]) * 16777619UL) & 0xffffffffUL;
+	sprintf(payload, "frame %ux%u pitch %lu", w, h, (unsigned long)p);
+	av_emit(s_last_frame, &s_got_frame, payload);
+}
+static void av_audio(int16_t l, int16_t r) { (void)l; (void)r; }
+static size_t av_audio_batch(const int16_t* d, size_t f) { (void)d; return f; }
+static void av_poll(void) { }
+static int16_t av_input(unsigned p, unsigned d, unsigned i, unsigned id)
+{
+	(void)p; (void)d; (void)i; (void)id;
+	return 0;
+}
+static bool av_environment(unsigned cmd, void* data)
+{
+	struct retro_variable* var;
+	switch (cmd)
+	{
+		case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+			((struct retro_log_callback*)data)->log = av_log;
+			return true;
+		case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+		case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+			*(const char**)data = s_system_dir;
+			return true;
+		case RETRO_ENVIRONMENT_GET_LANGUAGE:
+			*(unsigned*)data = RETRO_LANGUAGE_ENGLISH;
+			return true;
+		case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+			*(unsigned*)data = 2;
+			return true;
+		case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+		case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
+		case RETRO_ENVIRONMENT_SET_HW_RENDER:
+			return true;
+		case RETRO_ENVIRONMENT_SET_GEOMETRY:
+			{
+				const struct retro_game_geometry* g = (const struct retro_game_geometry*)data;
+				char payload[128];
+				if (!g)
+					return false;
+				sprintf(payload, "geometry %ux%u aspect %.4f",
+					g->base_width, g->base_height, (double)g->aspect_ratio);
+				av_emit(s_last_geom, &s_got_geom, payload);
+				return true;
+			}
+		case RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO:
+			{
+				const struct retro_system_av_info* info = (const struct retro_system_av_info*)data;
+				char payload[128], rate[32];
+				if (!info)
+					return false;
+				av_rate(rate, info->timing.sample_rate);
+				sprintf(payload, "avinfo base %ux%u max %ux%u fps %.4f rate %s",
+					info->geometry.base_width, info->geometry.base_height,
+					info->geometry.max_width, info->geometry.max_height,
+					info->timing.fps, rate);
+				av_emit(s_last_av, &s_got_av, payload);
+				return true;
+			}
+		case RETRO_ENVIRONMENT_GET_VARIABLE:
+			var = (struct retro_variable*)data;
+			var->value = av_opt(var->key);
+			return var->value != NULL;
+		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+			*(bool*)data = false;
+			return true;
+		default:
+			return false;
+	}
+}
+int main(int argc, char** argv)
+{
+	char bios_path[1100];
+	AV_HANDLE h;
+	av_set_environment_t* set_environment;
+	av_set_video_t* set_video;
+	av_set_audio_t* set_audio;
+	av_set_audio_batch_t* set_audio_batch;
+	av_set_input_poll_t* set_poll;
+	av_set_input_state_t* set_input;
+	av_simple_t *init_fn, *deinit_fn, *unload_game, *run;
+	av_load_game_t* load_game;
+	av_get_av_info_t* get_av;
+	struct retro_system_av_info info;
+	char rate[32];
+	unsigned frames, i;
+	if (argc < 5 || argc > 6)
+	{
+		fprintf(stderr, "usage: avtrace <core> <scratch> <bios> <frames> [key=value;...]\n");
+		return 1;
+	}
+	if (!av_frames_arg(argv[4], &frames) || (argc == 6 && !av_parse_opts(argv[5])) ||
+		strlen(argv[2]) >= sizeof(s_system_dir))
+	{
+		fprintf(stderr, "avtrace: bad frames, options or scratch path\n");
+		return 1;
+	}
+	strcpy(s_system_dir, argv[2]);
+	s_bios_name = av_base(argv[3]);
+	if (!s_bios_name[0] || !av_mkdirs(bios_path, sizeof(bios_path)) || !av_copy(argv[3], bios_path))
+	{
+		fprintf(stderr, "avtrace: cannot install bios %s\n", argv[3]);
+		return 1;
+	}
+	h = av_dlopen(argv[1]);
+	if (!h)
+	{
+		fprintf(stderr, "avtrace: cannot load %s\n", argv[1]);
+		return 2;
+	}
+	set_environment = (av_set_environment_t*)av_sym(h, "retro_set_environment");
+	set_video = (av_set_video_t*)av_sym(h, "retro_set_video_refresh");
+	set_audio = (av_set_audio_t*)av_sym(h, "retro_set_audio_sample");
+	set_audio_batch = (av_set_audio_batch_t*)av_sym(h, "retro_set_audio_sample_batch");
+	set_poll = (av_set_input_poll_t*)av_sym(h, "retro_set_input_poll");
+	set_input = (av_set_input_state_t*)av_sym(h, "retro_set_input_state");
+	init_fn = (av_simple_t*)av_sym(h, "retro_init");
+	deinit_fn = (av_simple_t*)av_sym(h, "retro_deinit");
+	unload_game = (av_simple_t*)av_sym(h, "retro_unload_game");
+	run = (av_simple_t*)av_sym(h, "retro_run");
+	load_game = (av_load_game_t*)av_sym(h, "retro_load_game");
+	get_av = (av_get_av_info_t*)av_sym(h, "retro_get_system_av_info");
+	if (!set_environment || !set_video || !set_audio || !set_audio_batch || !set_poll ||
+		!set_input || !init_fn || !deinit_fn || !unload_game || !run || !load_game || !get_av)
+	{
+		fprintf(stderr, "avtrace: core is missing a libretro export\n");
+		return 2;
+	}
+	set_environment(av_environment);
+	set_video(av_video);
+	set_audio(av_audio);
+	set_audio_batch(av_audio_batch);
+	set_poll(av_poll);
+	set_input(av_input);
+	init_fn();
+	if (!load_game(NULL))
+	{
+		fprintf(stderr, "avtrace: retro_load_game failed\n");
+		deinit_fn();
+		return 3;
+	}
+	get_av(&info);
+	av_rate(rate, info.timing.sample_rate);
+	printf("av0 base %ux%u max %ux%u aspect %.4f fps %.4f rate %s\n",
+		info.geometry.base_width, info.geometry.base_height,
+		info.geometry.max_width, info.geometry.max_height,
+		(double)info.geometry.aspect_ratio, info.timing.fps, rate);
+	s_av0_done = 1;
+	for (i = 0; i < (unsigned)s_nearly; i++)
+		printf("%s\n", s_early[i]);
+	fflush(stdout);
+	for (i = 0; i < frames; i++)
+	{
+		s_run = i + 1;
+		run();
+	}
+	printf("end runs %u frames %u null %u last %08lx\n", frames, s_shown, s_nulls, s_hash);
+	fflush(stdout);
+	unload_game();
+	deinit_fn();
+	return 0;
+}
