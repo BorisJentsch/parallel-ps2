@@ -117,8 +117,9 @@ same mip_shaded mip_shaded.mt
 # that second once the frame loop has started. Linux only: it stops that
 # one thread with ptrace.
 if [ "$(uname -s)" = Linux ]; then
-	${CC:-cc} -Wall -Wextra -O2 -D_GNU_SOURCE -o "$DIR/wedge" "$DIR/wedge.c"
-	if ! "$DIR/wedge" "$DIR/swdraw" "$CORE" block_offset_read; then
+	${CC:-cc} -std=c89 -pedantic -Wall -Wextra -O2 -D_GNU_SOURCE \
+		-o "$DIR/wedge" "$DIR/wedge.c"
+	if ! timeout 60 "$DIR/wedge" "$DIR/swdraw" "$CORE" block_offset_read; then
 		echo "  FAIL: block_offset_read changed when a vsync was late"
 		failed=1
 	fi

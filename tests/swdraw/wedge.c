@@ -22,16 +22,6 @@
 #include <sys/wait.h>
 #include <time.h>
 
-#ifndef PTRACE_SEIZE
-#define PTRACE_SEIZE 0x4206
-#endif
-#ifndef PTRACE_INTERRUPT
-#define PTRACE_INTERRUPT 0x4207
-#endif
-#ifndef __WALL
-#define __WALL 0x40000000
-#endif
-
 static int read_line(const char* path, char* buf, size_t n)
 {
 	FILE* f;
@@ -112,10 +102,33 @@ static int find_ee(int pid)
 	return other;
 }
 
+/* Collect the stop, but do not wait forever if it never arrives. */
+static int wait_stopped(int pid, int ee)
+{
+	int spins;
+	int st;
+	int r;
+	struct timespec ts;
+	for (spins = 0; spins < 200; spins++)
+	{
+		r = waitpid(ee, &st, __WALL | WNOHANG);
+		if (r == ee)
+			return 1;
+		r = waitpid(pid, &st, __WALL | WNOHANG);
+		if (r == pid && WIFSTOPPED(st))
+			return 1;
+		if (r == pid)
+			return 0;
+		ts.tv_sec = 0;
+		ts.tv_nsec = 10000000L;
+		nanosleep(&ts, NULL);
+	}
+	return 0;
+}
+
 static int hold_ee(int pid)
 {
 	int ee;
-	int st;
 	struct timespec ts;
 	int spins;
 	ee = -1;
@@ -145,13 +158,52 @@ static int hold_ee(int pid)
 		ptrace(PTRACE_DETACH, ee, NULL, NULL);
 		return 0;
 	}
-	/* Collect the stop so it is not left for the exit wait. */
-	waitpid(ee, &st, __WALL);
+	if (!wait_stopped(pid, ee))
+	{
+		fprintf(stderr, "wedge: EE %d did not stop\n", ee);
+		ptrace(PTRACE_DETACH, ee, NULL, NULL);
+		return 0;
+	}
 	ts.tv_sec = 1;
 	ts.tv_nsec = 500000000L;
 	nanosleep(&ts, NULL);
 	if (ptrace(PTRACE_DETACH, ee, NULL, NULL) != 0)
 		fprintf(stderr, "wedge: detach %d: %s\n", ee, strerror(errno));
+	return 1;
+}
+
+/* 1 if this process may trace a child, 0 if the kernel refuses, -1 if the
+ * probe itself failed. A refusal is EPERM, EACCES or ENOSYS from PTRACE_SEIZE. */
+static int ptrace_permitted(void)
+{
+	pid_t child;
+	int st;
+	int err;
+	child = fork();
+	if (child < 0)
+	{
+		fprintf(stderr, "wedge: fork: %s\n", strerror(errno));
+		return -1;
+	}
+	if (child == 0)
+	{
+		alarm(5);
+		for (;;)
+			pause();
+	}
+	if (ptrace(PTRACE_SEIZE, child, NULL, NULL) != 0)
+	{
+		err = errno;
+		kill(child, SIGKILL);
+		waitpid(child, &st, 0);
+		if (err == EPERM || err == EACCES || err == ENOSYS)
+			return 0;
+		fprintf(stderr, "wedge: ptrace probe: %s\n", strerror(err));
+		return -1;
+	}
+	ptrace(PTRACE_DETACH, child, NULL, NULL);
+	kill(child, SIGKILL);
+	waitpid(child, &st, 0);
 	return 1;
 }
 
@@ -270,11 +322,23 @@ int main(int argc, char** argv)
 	char scratch2[64];
 	char mark[80];
 	int rc;
+	int perm;
 	if (argc != 4)
 	{
 		fprintf(stderr, "usage: wedge <swdraw> <core> <case>\n");
 		return 2;
 	}
+	/* Where the kernel refuses ptrace the check cannot hold the EE.
+	 * Skip; do not fail the suite and do not wait. */
+	perm = ptrace_permitted();
+	if (perm == 0)
+	{
+		printf("skip: wedge: ptrace is not permitted\n");
+		fflush(stdout);
+		return 0;
+	}
+	if (perm < 0)
+		return 1;
 	/* A missed stop or a detach that never returns must not hang the suite. */
 	alarm(45);
 	strcpy(scratch, "/tmp/swdraw-wedge-a.XXXXXX");
