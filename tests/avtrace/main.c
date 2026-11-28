@@ -41,6 +41,8 @@ static int s_check, s_check_fail, s_have_prev, s_weave_parity;
 /* Second load in this process: the emulated rate must be announced again.
  * After a reset, that announce is the emulated rate, not the boot rate. */
 static int s_reload, s_do_reset, s_saw_emulated, s_saw_boot;
+/* Armed for one run: a picture while retro_run is not the caller. */
+static int s_inside, s_in_run;
 static unsigned s_prev_w, s_prev_h;
 static unsigned char s_prev[640 * 512 * 4];
 /* POSIX dlsym returns an object pointer; copy it as tests/swdraw/main.c does. */
@@ -295,6 +297,10 @@ static void av_video(const void* d, unsigned w, unsigned h, size_t p) {
 		s_nulls++;
 		return;
 	}
+	if (s_inside && !s_in_run) {
+		fprintf(stderr, "avtrace: frame outside retro_run\n");
+		s_check_fail = 1;
+	}
 	s_shown++;
 	row = (const unsigned char*)d;
 	s_hash = 2166136261UL;
@@ -488,6 +494,8 @@ int main(int argc, char** argv) {
 		s_reload = 1;
 	if (av_opt("avtrace_reset"))
 		s_do_reset = 1;
+	if (av_opt("avtrace_inside"))
+		s_inside = 1;
 	if (av_opt("avtrace_check")) {
 		const char* chk = av_opt("avtrace_check");
 		if (!strcmp(chk, "bars"))
@@ -550,8 +558,11 @@ int main(int argc, char** argv) {
 		unsigned before, tries;
 		before = s_shown;
 		s_run = before + 1;
-		for (tries = 0; tries < 8 && s_shown == before; tries++)
+		for (tries = 0; tries < 8 && s_shown == before; tries++) {
+			s_in_run = 1;
 			run();
+			s_in_run = 0;
+		}
 		if (s_shown != before)
 			continue;
 		if (before == 0)
@@ -576,8 +587,11 @@ int main(int argc, char** argv) {
 			unsigned before, tries;
 			before = s_shown;
 			s_run = before + 1;
-			for (tries = 0; tries < 8 && s_shown == before; tries++)
+			for (tries = 0; tries < 8 && s_shown == before; tries++) {
+				s_in_run = 1;
 				run();
+				s_in_run = 0;
+			}
 			if (s_shown != before)
 				continue;
 			fprintf(stderr, "avtrace: reset: picture %u did not arrive\n", s_run);
@@ -622,8 +636,11 @@ int main(int argc, char** argv) {
 			unsigned before, tries;
 			before = s_shown;
 			s_run = before + 1;
-			for (tries = 0; tries < 8 && s_shown == before; tries++)
+			for (tries = 0; tries < 8 && s_shown == before; tries++) {
+				s_in_run = 1;
 				run();
+				s_in_run = 0;
+			}
 			if (s_shown != before)
 				continue;
 			if (before == 0)

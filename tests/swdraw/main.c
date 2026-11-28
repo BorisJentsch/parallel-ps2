@@ -235,12 +235,16 @@ static unsigned sl_emit_store64(unsigned char* rom, unsigned pc, unsigned base,
 static unsigned      s_disp_fbw = 10;
 static unsigned      s_disp_dh  = 447;
 static unsigned      s_disp_dy  = 50;      /* DISPLAY DY */
+static unsigned      s_disp_dx  = 636;     /* DISPLAY DX */
+static unsigned      s_disp_magh = 3;      /* DISPLAY MAGH */
 static unsigned      s_smode2   = 1;       /* interlaced */
 static unsigned      s_smode1_hi, s_smode1_lo; /* SMODE1, written when set */
 /* SetGsCrt in the reset program when a case asks: v1 is 2, a0 interlace,
  * a1 mode, a2 field mode. Left clear, the program is the one it was. */
 static unsigned      s_crt_call;
 static unsigned      s_crt_interlace, s_crt_mode, s_crt_field;
+/* Two later legs, each after a four-vsync wait: 240p, then 480i again. */
+static unsigned      s_crt_switch;
 static unsigned      s_display_off;        /* PMODE 0, DISPFB1 and DISPLAY1 left unset */
 static unsigned      s_pmode = 0xFF25u;    /* RC1, alpha FF */
 static unsigned      s_disp_psm;           /* DISPFB1's (and 2's) format */
@@ -2454,6 +2458,31 @@ static void case_crt_pal_576i(void)  { crt_display(1, 3, 0, 447, 50); }
 static void case_crt_pal_288p(void)  { crt_display(0, 3, 0, 447, 50); }
 static void case_crt_letterbox(void) { crt_display(1, 2, 0, 383, 114); }
 
+/* 480i, four vsyncs, the 240p full grid, four vsyncs, 480i again.
+ * DX, DY, MAGH, DH and the buffer width are the BIOS full grids. */
+static void case_crt_switch(void)
+{
+	frame_draw(0);
+	s_smode1_hi = 0x7;
+	s_smode1_lo = 0x40834504u;
+	s_syncv_hi = 0x00C78006u;
+	s_syncv_lo = 0x01A01801u;
+	s_smode2 = 1;
+	s_disp_dh = 479;
+	s_disp_dy = 34;
+	s_disp_dx = 652;
+	s_disp_magh = 3;
+	s_disp_fbw = 10;
+	s_disp_psm = 1;
+	s_pmode = 0x8046u;
+	s_circuit2 = 1;
+	s_crt_call = 1;
+	s_crt_interlace = 1;
+	s_crt_mode = 2;
+	s_crt_field = 0;
+	s_crt_switch = 1;
+}
+
 /* The scratchpad mapped with a TLB entry ten vsyncs after the frame is
  * drawn, and 64 words stored through it 40 vsyncs later: the stores reach
  * the scratchpad however the machine got there, a state loaded before the
@@ -3755,7 +3784,34 @@ static const struct { const char* name; void (*build)(void); const char* scale; 
 	{ "crt_pal_576i",    case_crt_pal_576i,  "1" },
 	{ "crt_pal_288p",    case_crt_pal_288p,  "1" },
 	{ "crt_letterbox",   case_crt_letterbox, "1" },
+	{ "crt_switch",      case_crt_switch,    "1" },
 };
+
+/* SetGsCrt, then one NTSC leg. SYNCV is stored before SMODE2: the rate
+ * is sampled on the SMODE2 write, and that sample reads the porch bit. */
+static unsigned sl_emit_crt_leg(unsigned char* rom, unsigned pc,
+	unsigned interlace, unsigned field, unsigned syncv_lo, unsigned smode2,
+	unsigned dh, unsigned dy, unsigned magh, unsigned fbw)
+{
+	unsigned dispfb, disp_hi, disp_lo;
+	dispfb = (fbw << 9) | (1u << 15);
+	disp_hi = 2559u | (dh << 12);
+	disp_lo = 652u | (dy << 12) | (magh << 23);
+	pc = sl_emit(rom, pc, SL_ORI(3, 0, 2));                 /* v1 = SetGsCrt */
+	pc = sl_emit(rom, pc, SL_ORI(4, 0, interlace));         /* a0 */
+	pc = sl_emit(rom, pc, SL_ORI(5, 0, 2));                 /* a1 = NTSC */
+	pc = sl_emit(rom, pc, SL_ORI(6, 0, field));             /* a2 */
+	pc = sl_emit(rom, pc, 0x0000000Cu);                     /* syscall */
+	pc = sl_emit(rom, pc, SL_LUI(8, 0xB200));
+	pc = sl_emit_store64(rom, pc, 8, 0x00, 0, 0x8046u);     /* PMODE, circuit 2 */
+	pc = sl_emit_store64(rom, pc, 8, 0x10, 0x7u, 0x40834504u); /* SMODE1 */
+	pc = sl_emit_store64(rom, pc, 8, 0x60, 0x00C78006u, syncv_lo); /* SYNCV */
+	pc = sl_emit_store64(rom, pc, 8, 0x20, 0, smode2);      /* SMODE2 */
+	pc = sl_emit_store64(rom, pc, 8, 0x70, 0, dispfb);      /* DISPFB1 */
+	pc = sl_emit_store64(rom, pc, 8, 0x80, disp_hi, disp_lo); /* DISPLAY1 */
+	pc = sl_emit_store64(rom, pc, 8, 0x90, 0, dispfb);      /* DISPFB2 */
+	return sl_emit_store64(rom, pc, 8, 0xA0, disp_hi, disp_lo); /* DISPLAY2 */
+}
 
 /* A 4MB image the core's BIOS scan accepts. The reset program turns on a
  * 640x448 interlaced display of read circuit 1, copies the packet to RAM
@@ -3778,6 +3834,14 @@ static int sl_write_bios(const char* path)
 		for (i = 0; i < s_ad_count; i++)
 			qw((unsigned)s_ad[i][1], (unsigned)s_ad[i][0], (unsigned)s_ad[i][2], 0);
 		kick(0, s_qw_count, 0);
+	}
+	if (s_crt_switch)
+	{
+		/* The same packet again, four vsyncs before each. The leg is
+		 * written after that wait, so the waited pictures stay the
+		 * mode already on screen. */
+		kick(0, s_qw_count, 4);
+		kick(0, s_qw_count, 4);
 	}
 	for (i = 0; i < s_qw_count; i++)
 		for (k = 0; k < 4; k++)
@@ -3828,12 +3892,12 @@ static int sl_write_bios(const char* path)
 	{
 		pc = sl_emit_store64(rom, pc, 8, 0x70, 0, (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB1 */
 		pc = sl_emit_store64(rom, pc, 8, 0x80, 2559u | (s_disp_dh << 12), /* DISPLAY1            */
-			636u | (s_disp_dy << 12) | (3u << 23));
+			s_disp_dx | (s_disp_dy << 12) | (s_disp_magh << 23));
 		if (s_circuit2)
 		{
 			pc = sl_emit_store64(rom, pc, 8, 0x90, 0, s_disp2_fbp | (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB2 */
 			pc = sl_emit_store64(rom, pc, 8, 0xA0, 2559u | (s_disp_dh << 12), /* DISPLAY2        */
-				636u | (s_disp_dy << 12) | (3u << 23));
+				s_disp_dx | (s_disp_dy << 12) | (s_disp_magh << 23));
 		}
 	}
 	/* Copy the quadwords: t3 = ROM source, t4 = RAM destination, t6 = words. */
@@ -3898,6 +3962,10 @@ static int sl_write_bios(const char* path)
 			pc = sl_emit(rom, pc, SL_BNE(15, 0, (wait - (pc + 4)) >> 2));
 			pc = sl_emit(rom, pc, 0);
 		}
+		if (s_crt_switch && k == 1)
+			pc = sl_emit_crt_leg(rom, pc, 0, 1, 0x01A01802u, 0, 239, 17, 7, 5);
+		if (s_crt_switch && k == 2)
+			pc = sl_emit_crt_leg(rom, pc, 1, 0, 0x01A01801u, 1, 479, 34, 3, 10);
 		if (s_kick_csr_reset[k])
 		{
 			pc = sl_emit(rom, pc, SL_ORI(9, 0, 0x200));               /* CSR.RESET               */
@@ -4057,6 +4125,8 @@ static int sl_write_bios(const char* path)
 	}
 	pc = sl_emit(rom, pc, SL_B(-1));                                 /* spin                    */
 	sl_emit(rom, pc, 0);
+	if (pc + 4 > 0x1000u)
+		return 0;
 	memcpy(rom + 0x1000, "RESET", 5);  sl_put32(rom + 0x1000 + 12, 0x1000);
 	memcpy(rom + 0x1010, "ROMDIR", 6); sl_put32(rom + 0x1010 + 12, 0x40);
 	memcpy(rom + 0x1020, "ROMVER", 6); sl_put32(rom + 0x1020 + 12, 0x10);

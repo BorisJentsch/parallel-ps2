@@ -8,6 +8,8 @@
 # Frame sizes there are the mode table: 640x448, 640x224, 640x512, 640x256.
 # frame_low and display_large are 640x480: they write no video mode.
 # crt_letterbox is 640x448. Bars and weave are checked on that run.
+# crt_switch is 480i, then 240p, then 480i. Its expect files are the
+# mode table and the BIOS full grids.
 set -e
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
@@ -75,7 +77,7 @@ fi
 # pcsx2_crt_native: values disabled and enabled, default disabled.
 timeout 300 $RUN "$TMP/avtrace" --crt-native "$CORE"
 CASES="present scan_field scan_noninterlaced interlace_frame_fade interlace_field_fade frame_low display_large \
-	crt_ntsc_480i crt_ntsc_240p crt_pal_576i crt_pal_288p crt_letterbox"
+	crt_ntsc_480i crt_ntsc_240p crt_pal_576i crt_pal_288p crt_letterbox crt_switch"
 for c in $CASES; do
 	timeout 300 $RUN "$TMP/swdraw" --bios "$TMP/$c.bin" "$c" >"$TMP/$c.meta"
 	frames=$(sed -n 's/^frames \(.*\)/\1/p' "$TMP/$c.meta")
@@ -87,6 +89,7 @@ for c in $CASES; do
 	d=$(mktemp -d -p "$TMP")
 	opt=
 	[ "$c" = display_large ] && opt=pcsx2_deinterlace_mode=Off
+	[ "$c" = crt_switch ] && opt=avtrace_inside=1
 	if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/$c.bin" "$frames" $opt >"$TMP/$c.trace" 2>"$TMP/$c.err"; then
 		echo "avtrace: $c: run failed"
 		cat "$TMP/$c.err" "$TMP/$c.trace"
@@ -105,6 +108,7 @@ for c in $CASES; do
 	frames=$(sed -n 's/^frames \(.*\)/\1/p' "$TMP/$c.meta")
 	d=$(mktemp -d -p "$TMP")
 	on=pcsx2_crt_native=enabled
+	[ "$c" = crt_switch ] && on="$on;avtrace_inside=1"
 	case $c in
 		crt_letterbox) on="$on;avtrace_check=bars" ;;
 		interlace_frame_fade|interlace_field_fade) on="$on;avtrace_check=weave" ;;
@@ -128,6 +132,32 @@ for c in $CASES; do
 	fi
 	echo "avtrace: $c on ok"
 done
+# A null on every try means the switch dropped a vsync. Stop at the
+# first end line that says null 0. The compare above is the first try.
+frames=$(sed -n 's/^frames \(.*\)/\1/p' "$TMP/crt_switch.meta")
+null_ok=0
+if grep -Eq '^end pics [0-9]+ null 0 ' "$TMP/crt_switch.on.trace"; then
+	null_ok=1
+fi
+n=1
+while [ "$null_ok" -eq 0 ] && [ "$n" -le 4 ]; do
+	d=$(mktemp -d -p "$TMP")
+	if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/crt_switch.bin" "$frames" \
+		'pcsx2_crt_native=enabled;avtrace_inside=1' >"$TMP/crt_switch.null.$n" 2>"$TMP/crt_switch.null.$n.err"; then
+		echo "avtrace: crt_switch on: null run failed"
+		cat "$TMP/crt_switch.null.$n.err" "$TMP/crt_switch.null.$n"
+		exit 1
+	fi
+	if grep -Eq '^end pics [0-9]+ null 0 ' "$TMP/crt_switch.null.$n"; then
+		null_ok=1
+	fi
+	n=$((n + 1))
+done
+if [ "$null_ok" -eq 0 ]; then
+	echo "avtrace: crt_switch presents a null frame with the option on"
+	exit 1
+fi
+echo "avtrace: crt_switch null ok"
 # A second load in this process must announce the emulated rate again.
 d=$(mktemp -d -p "$TMP")
 if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/crt_ntsc_240p.bin" 4 \
