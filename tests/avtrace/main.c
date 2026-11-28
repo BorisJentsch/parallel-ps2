@@ -157,7 +157,7 @@ static void av_emit(char* last, int* got, const char* payload) {
 	if (strlen(payload) >= sizeof(s_last_frame)) return;
 	*got = 1;
 	strcpy(last, payload);
-	sprintf(line, "run %u %s", s_run, payload);
+	sprintf(line, "pic %u %s", s_run, payload);
 	if (!s_av0_done && s_nearly < 8)
 		strcpy(s_early[s_nearly++], line);
 	else if (s_av0_done) {
@@ -324,7 +324,7 @@ int main(int argc, char** argv) {
 		failed = 1;
 		break;
 	}
-	printf("end runs %u frames %u null %u last %08lx\n", s_shown, s_shown, s_nulls, s_hash);
+	printf("end pics %u null %u last %08lx\n", s_shown, s_nulls, s_hash);
 	fflush(stdout);
 	unload_game();
 	deinit_fn();

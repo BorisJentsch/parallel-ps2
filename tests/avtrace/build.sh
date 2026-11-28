@@ -51,7 +51,7 @@ sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/late" >"$TMP/late
 diff -q "$TMP/plain.s" "$TMP/late.s" >/dev/null || { echo "avtrace: a null frame changed the trace"; diff -u "$TMP/plain.s" "$TMP/late.s"; exit 1; }
 echo "avtrace: null ok"
 stub_run 2 30 "$TMP/none" || { echo "avtrace: null-only run did not end"; exit 1; }
-grep -q 'null 8' "$TMP/none" && grep -q 'end runs 0 frames 0' "$TMP/none" || { echo "avtrace: null-only bound"; cat "$TMP/none"; exit 1; }
+grep -q 'null 8' "$TMP/none" && grep -q 'end pics 0' "$TMP/none" || { echo "avtrace: null-only bound"; cat "$TMP/none"; exit 1; }
 echo "avtrace: nodisplay ok"
 stub_run 3 2 "$TMP/bound" && { echo "avtrace: a missing picture was not a failure"; exit 1; }
 grep -q 'picture 2 did not arrive' "$TMP/stub.err" || { echo "avtrace: bound had no picture line"; exit 1; }
@@ -93,8 +93,13 @@ if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/present.bin" "$frames" \
 	cat "$TMP/wide.err" "$TMP/wide.trace"
 	exit 1
 fi
-if ! grep -Eq '^run [0-9]+ geometry 640x448 aspect 1\.7778$' "$TMP/wide.trace"; then
-	echo "avtrace: geometry: expected 'run N geometry 640x448 aspect 1.7778'"
+if ! grep -Eq '^av0 base 640x448 max 640x512 aspect 1\.7778 fps 59\.9401 rate 48000$' "$TMP/wide.trace"; then
+	echo "avtrace: geometry: av0 aspect is not 1.7778"
+	cat "$TMP/wide.trace"
+	exit 1
+fi
+if ! grep -Eq '^pic [0-9]+ geometry 640x448 aspect 1\.7778$' "$TMP/wide.trace"; then
+	echo "avtrace: geometry: expected 'pic N geometry 640x448 aspect 1.7778'"
 	cat "$TMP/wide.trace"
 	exit 1
 fi
