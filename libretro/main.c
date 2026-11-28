@@ -108,11 +108,13 @@ bool               host_option_fast_boot(void) { return s_option_fast_boot; }
 const char*        host_option_memcard_path(void) { return s_option_memcards; }
 
 bool pending_update_av_info = false;
-/* The first retro_run resumes an EE that has not reached a vsync, so
- * the rate read there is not the one at the frame gate. One hold, then
- * the next retro_run publishes it. A run that never sets a mode still
- * publishes on that second call. */
-static bool s_crt_av_held = false;
+/* A later load or a reset publishes again even when the rate matches.
+ * The announce itself waits for the frame: the flag is set on the
+ * SMODE1 write, and the rate is right only after SYNCV and SMODE2. */
+static bool s_crt_av_fresh = false;
+static bool s_crt_at_present = false;
+static retro_video_refresh_t s_video_frontend;
+static void crt_bind_video(void);
 /* The content's name without its extension; empty for shared cards. */
 static char s_content_name[PCSX2_PATH_MAX];
 const char* host_content_name(void) { return s_content_name; }
@@ -768,6 +770,7 @@ static void check_variables(bool first_run)
 		var.key = "pcsx2_crt_native";
 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
 			setting_crt_native = !strcmp(var.value, "enabled");
+		crt_bind_video();
 
 		var.key = "pcsx2_disable_interlace_offset";
 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
@@ -1741,7 +1744,11 @@ void vk_libretro_set_hwrender_interface(struct retro_hw_render_interface_vulkan 
 #endif
 
 void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { batch_cb = cb; }
-void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
+void retro_set_video_refresh(retro_video_refresh_t cb)
+{
+	s_video_frontend = cb;
+	crt_bind_video();
+}
 /* The core only ever uses batch_cb (audio_queue.h). The libretro API
  * still requires this symbol to exist, so accept the callback and
  * discard. */
@@ -2000,9 +2007,9 @@ void retro_reset(void)
 	cpu_thread_pause();
 	vm_reset();
 	/* The frame and the audio the EE had ready are the old machine's.
-	 * The next retro_run starts the new one. The rate announce waits
-	 * for the frame gate, as it does on a load. */
-	s_crt_av_held = false;
+	 * The next retro_run starts the new one. Its first frame publishes
+	 * the settled rate again. */
+	s_crt_av_fresh = true;
 	mtgs_pending.pending = 0;
 	audio_queue_discard();
 }
@@ -2694,7 +2701,7 @@ bool retro_load_game(const struct retro_game_info* game)
 	const char* system_base = NULL;
 	int format;
 
-	s_crt_av_held = false;
+	s_crt_av_fresh = true;
 	option_config_defaults();
 	/* No disc, no ELF, the source by the file name, fast boot by the
 	 * option, until set below. */
@@ -3073,13 +3080,10 @@ static void update_av_info(void)
 	bool geometry_changed;
 	bool max_changed;
 
-	if (setting_crt_native && gsVideoMode == GS_VIDEOMODE_UNINITIALIZED && !s_crt_av_held)
+	if (setting_crt_native && s_crt_av_fresh)
 	{
-		/* The call after this hold is a first announce. A later load
-		 * must not be dropped because it matches the previous rate. */
-		s_crt_av_held = true;
 		have_last = false;
-		return;
+		s_crt_av_fresh = false;
 	}
 
 	retro_get_system_av_info(&av_info);
@@ -3120,10 +3124,33 @@ static void update_av_info(void)
 		return;
 	}
 
-	if (hw_vulkan && mtgs_is_open())
+	/* At the present the EE is already held behind this vsync. */
+	if (hw_vulkan && mtgs_is_open() && !s_crt_at_present)
 		cpu_thread_pause();
 
 	environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av_info);
+}
+
+/* Option on: the rate is read as this frame is delivered, then the
+ * frame is forwarded. A null is not a mode's first frame. */
+static void crt_present(const void* data, unsigned width, unsigned height, size_t pitch)
+{
+	if (data && (pending_update_av_info || s_crt_av_fresh))
+	{
+		s_crt_at_present = true;
+		update_av_info();
+		s_crt_at_present = false;
+	}
+	if (s_video_frontend)
+		s_video_frontend(data, width, height, pitch);
+}
+
+static void crt_bind_video(void)
+{
+	if (setting_crt_native && s_video_frontend)
+		video_cb = crt_present;
+	else
+		video_cb = s_video_frontend;
 }
 
 void retro_run(void)
@@ -3137,7 +3164,7 @@ void retro_run(void)
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
 		check_variables(false);
 
-	if (pending_update_av_info)
+	if (pending_update_av_info && !setting_crt_native)
 		update_av_info();
 
 	pad_input_update();

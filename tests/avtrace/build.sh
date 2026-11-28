@@ -171,6 +171,25 @@ if [ "$null_ok" -eq 0 ]; then
 	exit 1
 fi
 echo "avtrace: crt_switch null ok"
+# Twenty option-on runs. Nulls aside, one early or late announce fails.
+n=1
+while [ "$n" -le 20 ]; do
+	d=$(mktemp -d -p "$TMP")
+	if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/crt_switch.bin" "$frames" \
+		'pcsx2_crt_native=enabled;avtrace_inside=1' >"$TMP/crt_switch.same.$n" 2>"$TMP/crt_switch.same.$n.err"; then
+		echo "avtrace: crt_switch: run $n failed"
+		cat "$TMP/crt_switch.same.$n.err"
+		exit 1
+	fi
+	sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/crt_switch.same.$n" >"$TMP/crt_switch.same.$n.got"
+	if ! diff -q "$DIR/expect/crt_switch.on.txt" "$TMP/crt_switch.same.$n.got" >/dev/null; then
+		echo "avtrace: crt_switch: run $n trace differs"
+		diff -u "$DIR/expect/crt_switch.on.txt" "$TMP/crt_switch.same.$n.got"
+		exit 1
+	fi
+	n=$((n + 1))
+done
+echo "avtrace: crt_switch same ok"
 # A second load in this process must announce the emulated rate again.
 d=$(mktemp -d -p "$TMP")
 if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/crt_ntsc_240p.bin" 4 \
