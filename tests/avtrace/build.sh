@@ -38,6 +38,23 @@ cc_one() {
 }
 cc_one "$TMP/swdraw" "$ROOT/tests/swdraw/main.c"
 cc_one "$TMP/avtrace" "$DIR/main.c"
+# A null frame must not change the compared trace. No PS2 core required.
+cc_one "$TMP/stub.so" "$DIR/stub.c" -shared -fPIC
+: > "$TMP/empty"
+stub_run() {
+	d=$(mktemp -d -p "$TMP")
+	AVTRACE_NULL=$1 timeout 300 $RUN "$TMP/avtrace" "$TMP/stub.so" "$d" "$TMP/empty" "$2" >"$3" 2>"$TMP/stub.err"
+}
+stub_run 0 1 "$TMP/plain" && stub_run 1 1 "$TMP/late" || { echo "avtrace: stub run failed"; exit 1; }
+sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/plain" >"$TMP/plain.s"
+sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/late" >"$TMP/late.s"
+diff -q "$TMP/plain.s" "$TMP/late.s" >/dev/null || { echo "avtrace: a null frame changed the trace"; diff -u "$TMP/plain.s" "$TMP/late.s"; exit 1; }
+echo "avtrace: null ok"
+stub_run 2 30 "$TMP/none" || { echo "avtrace: null-only run did not end"; exit 1; }
+grep -q 'null 8' "$TMP/none" && grep -q 'end runs 0 frames 0' "$TMP/none" || { echo "avtrace: null-only bound"; cat "$TMP/none"; exit 1; }
+echo "avtrace: nodisplay ok"
+stub_run 3 2 "$TMP/bound" && { echo "avtrace: a missing picture was not a failure"; exit 1; }
+echo "avtrace: bound ok"
 if [ ! -f "$CORE" ]; then
 	echo "skip: no core at $CORE (build it, or set LRPS2_CORE)"
 	exit 0
@@ -79,20 +96,3 @@ if ! grep -Eq '^run [0-9]+ geometry 640x448 aspect 1\.7778$' "$TMP/wide.trace"; 
 	exit 1
 fi
 echo "avtrace: geometry ok"
-# A null frame must not change the compared trace. Same core, one missed vsync.
-cc_one "$TMP/stub.so" "$DIR/stub.c" -shared -fPIC
-: > "$TMP/empty"
-stub_run() {
-	d=$(mktemp -d -p "$TMP")
-	AVTRACE_NULL=$1 timeout 300 $RUN "$TMP/avtrace" "$TMP/stub.so" "$d" "$TMP/empty" "$2" >"$3" 2>"$TMP/stub.err"
-}
-stub_run 0 1 "$TMP/plain" && stub_run 1 1 "$TMP/late" || { echo "avtrace: stub run failed"; exit 1; }
-sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/plain" >"$TMP/plain.s"
-sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/late" >"$TMP/late.s"
-diff -q "$TMP/plain.s" "$TMP/late.s" >/dev/null || { echo "avtrace: a null frame changed the trace"; diff -u "$TMP/plain.s" "$TMP/late.s"; exit 1; }
-echo "avtrace: null ok"
-stub_run 2 30 "$TMP/none" || { echo "avtrace: null-only run did not end"; exit 1; }
-grep -q 'null 8' "$TMP/none" && grep -q 'end runs 0 frames 0' "$TMP/none" || { echo "avtrace: null-only bound"; cat "$TMP/none"; exit 1; }
-echo "avtrace: nodisplay ok"
-stub_run 3 2 "$TMP/bound" && { echo "avtrace: a missing picture was not a failure"; exit 1; }
-echo "avtrace: bound ok"
