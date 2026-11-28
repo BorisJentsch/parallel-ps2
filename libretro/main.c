@@ -108,6 +108,11 @@ bool               host_option_fast_boot(void) { return s_option_fast_boot; }
 const char*        host_option_memcard_path(void) { return s_option_memcards; }
 
 bool pending_update_av_info = false;
+/* The first retro_run resumes an EE that has not reached a vsync, so
+ * the rate read there is not the one at the frame gate. One hold, then
+ * the next retro_run publishes it. A run that never sets a mode still
+ * publishes on that second call. */
+static bool s_crt_av_held = false;
 /* The content's name without its extension; empty for shared cards. */
 static char s_content_name[PCSX2_PATH_MAX];
 const char* host_content_name(void) { return s_content_name; }
@@ -1983,7 +1988,10 @@ void retro_get_system_av_info(struct retro_system_av_info* info)
 
 	gs_vr_aspect = info->geometry.aspect_ratio;
 
-	info->timing.fps         = (retro_get_region() == RETRO_REGION_NTSC) ? (60.0f / 1.001f) : 50.0f;
+	if (setting_crt_native)
+		info->timing.fps = GetVerticalFrequencyMilliHz() / 1000.0;
+	else
+		info->timing.fps         = (retro_get_region() == RETRO_REGION_NTSC) ? (60.0f / 1.001f) : 50.0f;
 	info->timing.sample_rate = 48000;
 }
 
@@ -2684,6 +2692,7 @@ bool retro_load_game(const struct retro_game_info* game)
 	const char* system_base = NULL;
 	int format;
 
+	s_crt_av_held = false;
 	option_config_defaults();
 	/* No disc, no ELF, the source by the file name, fast boot by the
 	 * option, until set below. */
@@ -3061,14 +3070,26 @@ static void update_av_info(void)
 	bool timing_changed;
 	bool geometry_changed;
 	bool max_changed;
+
+	if (setting_crt_native && gsVideoMode == GS_VIDEOMODE_UNINITIALIZED && !s_crt_av_held)
+	{
+		s_crt_av_held = true;
+		return;
+	}
+
 	retro_get_system_av_info(&av_info);
 	pending_update_av_info = false;
 
 
 	hw_vulkan = (hw_render.context_type == RETRO_HW_CONTEXT_VULKAN);
-	timing_changed = !have_last
-		|| fabs(av_info.timing.fps - last_fps) > 0.25
-		|| av_info.timing.sample_rate != last_sample_rate;
+	if (setting_crt_native)
+		timing_changed = !have_last
+			|| fabs(av_info.timing.fps - last_fps) > 0.001
+			|| av_info.timing.sample_rate != last_sample_rate;
+	else
+		timing_changed = !have_last
+			|| fabs(av_info.timing.fps - last_fps) > 0.25
+			|| av_info.timing.sample_rate != last_sample_rate;
 	geometry_changed = !have_last
 		|| av_info.geometry.base_width != last_width
 		|| av_info.geometry.base_height != last_height

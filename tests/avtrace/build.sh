@@ -6,6 +6,7 @@
 # The crt_* cases record today's trace with the option off.
 # expect/<case>.on.txt is the same run with pcsx2_crt_native=enabled.
 # Frame sizes there are the mode table: 640x448, 640x224, 640x512, 640x256.
+# frame_low and display_large are 640x480: they write no video mode.
 # crt_letterbox is 640x448. Bars and weave are checked on that run.
 set -e
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
