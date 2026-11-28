@@ -261,6 +261,7 @@ tests/ata/*.img
 /tests/eestage/eestage.exe
 /tests/swdraw/swdraw
 /tests/swdraw/swdraw.exe
+/tests/swdraw/wedge
 /tests/gsjit/gsjit
 /tests/gsjit/gsjit.exe
 /tests/latency/latency

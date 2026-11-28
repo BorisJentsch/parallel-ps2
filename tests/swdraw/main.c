@@ -114,6 +114,22 @@ static void sl_video(const void* d, unsigned w, unsigned h, size_t p)
 				s_hash = ((s_hash ^ row[x]) * 16777619UL) & 0xffffffffUL;
 	}
 }
+/* The wedge test waits until this file exists, which is the moment the
+ * frame loop starts and not the boot before it. Unset on an ordinary run. */
+static void sl_mark_loop(void)
+{
+	const char* path;
+	FILE* f;
+	path = getenv("SWDRAW_MARK");
+	if (!path || !path[0])
+		return;
+	f = fopen(path, "w");
+	if (!f)
+		return;
+	fputc('1', f);
+	fclose(f);
+}
+
 static void sl_audio(int16_t l, int16_t r) { (void)l; (void)r; }
 static size_t sl_audio_batch(const int16_t* d, size_t f) { (void)d; return f; }
 static void sl_poll(void) { }
@@ -4001,6 +4017,31 @@ static int sl_state_has_run(retro_serialize_size_t* serialize_size,
 	return run >= 64;
 }
 
+/* One picture. retro_run passes a null frame when the EE has not posted
+ * a vsync within a second, and presents that vsync on a later call.
+ * Counting the null spends one of the run's frames on the picture before
+ * it, so the hash is that earlier picture while the line still says the
+ * run completed. A display that was never set up passes only null frames;
+ * those are the run. */
+static int sl_run_picture(retro_simple_t* run)
+{
+	unsigned before;
+	unsigned tries;
+	if (s_display_off)
+	{
+		run();
+		return 1;
+	}
+	before = s_drawn;
+	tries = 0;
+	while (tries < 8 && s_drawn == before)
+	{
+		run();
+		tries++;
+	}
+	return s_drawn != before;
+}
+
 /* From a savestate taken now, the next SL_REWIND_FRAMES frames are run,
  * the state loaded, and the frames run again: each must hash as it did. */
 #define SL_REWIND_FRAMES 30
@@ -4019,7 +4060,8 @@ static int sl_rewind(retro_simple_t* run, retro_serialize_size_t* serialize_size
 	}
 	for (i = 0; i < SL_REWIND_FRAMES; i++)
 	{
-		run();
+		if (!sl_run_picture(run))
+			return 0;
 		first[i] = s_hash;
 	}
 	if (!unserialize(state, size))
@@ -4030,7 +4072,8 @@ static int sl_rewind(retro_simple_t* run, retro_serialize_size_t* serialize_size
 	}
 	for (i = 0; i < SL_REWIND_FRAMES; i++)
 	{
-		run();
+		if (!sl_run_picture(run))
+			return 0;
 		if (s_hash != first[i])
 		{
 			if (!bad)
@@ -4153,8 +4196,14 @@ int main(int argc, char** argv)
 		fprintf(stderr, "swdraw: retro_load_game failed\n");
 		return 3;
 	}
+	sl_mark_loop();
 	for (frame = 0; frame < s_run_frames; frame++)
-		run();
+		if (!sl_run_picture(run))
+		{
+			fprintf(stderr, "swdraw: %s: no picture for frame %d\n",
+				s_cases[c].name, frame);
+			return 4;
+		}
 	/* The loop's page write-protected, as a recompiler leaves a page it
 	 * compiled from: the arm64 EE is interpreted until a game runs, so
 	 * here that is done by hand. */
@@ -4188,7 +4237,12 @@ int main(int argc, char** argv)
 		}
 		reset();
 		for (frame = 0; frame < s_run_frames; frame++)
-			run();
+			if (!sl_run_picture(run))
+			{
+				fprintf(stderr, "swdraw: %s: no picture for frame %d after the reset\n",
+					s_cases[c].name, frame);
+				return 4;
+			}
 		if (s_hash != before)
 		{
 			fprintf(stderr, "swdraw: %s: the picture after the reset is %08lx, was %08lx\n",
@@ -4212,6 +4266,10 @@ int main(int argc, char** argv)
 		fprintf(stderr, "swdraw: %s: no frame was drawn\n", s_cases[c].name);
 		return 4;
 	}
-	printf("swdraw: %s ok, %u frames, last %08lx\n", s_cases[c].name, s_frames, s_hash);
+	/* The count is the pictures asked for. A null stand-in is not one of
+	 * them, so a late vsync does not move the count or the hash. A
+	 * display that was never set up has only the stand-ins. */
+	printf("swdraw: %s ok, %u frames, last %08lx\n", s_cases[c].name,
+		s_display_off ? s_frames : s_drawn, s_hash);
 	return 0;
 }

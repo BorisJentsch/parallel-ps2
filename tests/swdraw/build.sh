@@ -111,4 +111,16 @@ same wrap_gradient wrap_gradient.mt
 # A mipmapped texture at a constant LOD under shaded triangles: the
 # picture on four rasterizers is the one drawn on one.
 same mip_shaded mip_shaded.mt
+
+# A vsync that misses the core's one-second wedge has to hash the same
+# picture as a run it did not miss. The helper holds the EE thread past
+# that second once the frame loop has started. Linux only: it stops that
+# one thread with ptrace.
+if [ "$(uname -s)" = Linux ]; then
+	${CC:-cc} -Wall -Wextra -O2 -D_GNU_SOURCE -o "$DIR/wedge" "$DIR/wedge.c"
+	if ! "$DIR/wedge" "$DIR/swdraw" "$CORE" block_offset_read; then
+		echo "  FAIL: block_offset_read changed when a vsync was late"
+		failed=1
+	fi
+fi
 exit $failed
