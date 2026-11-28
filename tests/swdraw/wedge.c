@@ -68,12 +68,13 @@ static int thread_futex(int pid, int tid, unsigned long* op, unsigned long* time
 /* Which non-main thread to hold.
  *
  * The parked VU worker is the thread in an untimed futex whose op is
- * 0x89 (FUTEX_WAIT_BITSET_PRIVATE, scond_wait). Hold the other non-main
- * thread only once that worker is the only such park and exactly one
- * other thread is visible. A worker sampled while it is running, with
- * the EE blocked in the eventcount (FUTEX_WAIT_PRIVATE, 128), must not
- * be held: that leaves the EE posting and the picture compare passes
- * without a late vsync. -1 means the sample does not say. */
+ * 0x89 (FUTEX_WAIT_BITSET_PRIVATE): that is its idle park. Hold the
+ * other non-main thread only once that worker is the only such park
+ * and exactly one other thread is visible. A worker sampled while it
+ * is running, with the EE blocked in the eventcount
+ * (FUTEX_WAIT_PRIVATE, 128), must not be held: that leaves the EE
+ * posting and the picture compare passes without a late vsync.
+ * -1 means the sample does not say. */
 static int pick_hold(int main_tid, const int* tid, const int* kind,
 		const unsigned long* op, const unsigned long* timeout, int n)
 {
