@@ -54,6 +54,7 @@ stub_run 2 30 "$TMP/none" || { echo "avtrace: null-only run did not end"; exit 1
 grep -q 'null 8' "$TMP/none" && grep -q 'end runs 0 frames 0' "$TMP/none" || { echo "avtrace: null-only bound"; cat "$TMP/none"; exit 1; }
 echo "avtrace: nodisplay ok"
 stub_run 3 2 "$TMP/bound" && { echo "avtrace: a missing picture was not a failure"; exit 1; }
+grep -q 'picture 2 did not arrive' "$TMP/stub.err" || { echo "avtrace: bound had no picture line"; exit 1; }
 echo "avtrace: bound ok"
 if [ ! -f "$CORE" ]; then
 	echo "skip: no core at $CORE (build it, or set LRPS2_CORE)"
@@ -69,7 +70,9 @@ for c in $CASES; do
 		exit 1
 	fi
 	d=$(mktemp -d -p "$TMP")
-	if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/$c.bin" "$frames" >"$TMP/$c.trace" 2>"$TMP/$c.err"; then
+	opt=
+	[ "$c" = display_large ] && opt=pcsx2_deinterlace_mode=Off
+	if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/$c.bin" "$frames" $opt >"$TMP/$c.trace" 2>"$TMP/$c.err"; then
 		echo "avtrace: $c: run failed"
 		cat "$TMP/$c.err" "$TMP/$c.trace"
 		exit 1

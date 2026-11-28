@@ -1,7 +1,6 @@
 /* avtrace <core> <scratch> <bios> <frames> [key=value;...]
- * The printed number is the picture being acquired, not the retro_run
- * call. A null frame is a missed vsync: try again, at most 8 calls,
- * then fail. Only null frames means the display was never set up. */
+ * The number is the picture being acquired. A null frame is a missed
+ * vsync: try again, at most 8 calls, then fail. Only nulls: end. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,8 +118,7 @@ static int av_parse_opts(const char* s) {
 		s_keys[s_nopts] = p;
 		s_vals[s_nopts] = eq + 1;
 		s_nopts++;
-		if (!semi)
-			break;
+		if (!semi) break;
 		p = semi + 1;
 	}
 	return 1;
@@ -132,18 +130,20 @@ static const char* av_opt(const char* key) {
 	if (!strcmp(key, "pcsx2_bios")) return s_bios_name;
 	if (!strcmp(key, "pcsx2_renderer")) return "Software (SW)";
 	if (!strcmp(key, "pcsx2_fastboot")) return "disabled";
+	/* swdraw's callback: no extra raster threads, native scale. */
+	if (!strcmp(key, "pcsx2_sw_renderer_threads")) return "0";
+	if (!strcmp(key, "pcsx2_upscale_multiplier")) return "1";
+	if (!strcmp(key, "pcsx2_deinterlace_mode")) return "Automatic";
 	return NULL;
 }
 static void av_log(enum retro_log_level level, const char* fmt, ...) {
 	va_list ap;
-	if (level < RETRO_LOG_ERROR)
-		return;
+	if (level < RETRO_LOG_ERROR) return;
 	va_start(ap, fmt);
 	fprintf(stderr, "avtrace: core: ");
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
 }
-/* 48000 stays "48000", not "48000.0000". */
 static void av_rate(char* dst, double rate) {
 	if (rate >= 0.0 && rate < 4294967295.0 && rate == (double)(unsigned long)rate)
 		sprintf(dst, "%lu", (unsigned long)rate);
@@ -153,10 +153,8 @@ static void av_rate(char* dst, double rate) {
 /* The first report is kept even when it repeats av0: the frontend was told again. */
 static void av_emit(char* last, int* got, const char* payload) {
 	char line[160];
-	if (*got && !strcmp(last, payload))
-		return;
-	if (strlen(payload) >= sizeof(s_last_frame))
-		return;
+	if (*got && !strcmp(last, payload)) return;
+	if (strlen(payload) >= sizeof(s_last_frame)) return;
 	*got = 1;
 	strcpy(last, payload);
 	sprintf(line, "run %u %s", s_run, payload);
@@ -320,7 +318,6 @@ int main(int argc, char** argv) {
 			run();
 		if (s_shown != before)
 			continue;
-		/* Only null frames: the display was never set up. */
 		if (before == 0)
 			break;
 		fprintf(stderr, "avtrace: picture %u did not arrive\n", s_run);
