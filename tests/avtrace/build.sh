@@ -70,6 +70,19 @@ echo "avtrace: nodisplay ok"
 stub_run 3 2 "$TMP/bound" && { echo "avtrace: a missing picture was not a failure"; exit 1; }
 grep -q 'picture 2 did not arrive' "$TMP/stub.err" || { echo "avtrace: bound had no picture line"; exit 1; }
 echo "avtrace: bound ok"
+# A picture from retro_load_game is not inside retro_run.
+d=$(mktemp -d -p "$TMP")
+if AVTRACE_NULL=5 timeout 300 $RUN "$TMP/avtrace" "$TMP/stub.so" "$d" "$TMP/empty" 1 avtrace_inside=1 \
+	>"$TMP/outside.trace" 2>"$TMP/outside.err"; then
+	echo "avtrace: a frame outside retro_run was accepted"
+	exit 1
+fi
+grep -q 'avtrace: frame outside retro_run' "$TMP/outside.err" || {
+	echo "avtrace: outside: missing failure line"
+	cat "$TMP/outside.err"
+	exit 1
+}
+echo "avtrace: outside ok"
 if [ ! -f "$CORE" ]; then
 	echo "skip: no core at $CORE (build it, or set LRPS2_CORE)"
 	exit 0

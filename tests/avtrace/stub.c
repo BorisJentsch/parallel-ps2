@@ -1,5 +1,5 @@
 /* AVTRACE_NULL: 1 null then a picture, 2 nulls only, 3 one picture then nulls,
- * 4 a null between two pictures. */
+ * 4 a null between two pictures, 5 a picture from retro_load_game. */
 #include <libretro.h>
 #include <stdlib.h>
 static retro_environment_t s_env;
@@ -14,7 +14,16 @@ void retro_set_input_state(retro_input_state_t cb) { (void)cb; }
 void retro_init(void) { const char* m = getenv("AVTRACE_NULL"); s_mode = m ? atoi(m) : 0; }
 void retro_deinit(void) { }
 void retro_unload_game(void) { }
-bool retro_load_game(const struct retro_game_info* g) { (void)g; return true; }
+bool retro_load_game(const struct retro_game_info* g) {
+	static unsigned pix[4];
+	(void)g;
+	/* Not inside retro_run. The harness must reject the picture. */
+	if (s_mode == 5 && s_vid) {
+		pix[0] = 1;
+		s_vid(pix, 4, 1, 16);
+	}
+	return true;
+}
 void retro_get_system_av_info(struct retro_system_av_info* a) {
 	a->geometry.base_width = a->geometry.max_width = 4;
 	a->geometry.base_height = a->geometry.max_height = 1;
