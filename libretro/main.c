@@ -116,8 +116,10 @@ static bool s_crt_at_present = false;
 static retro_video_refresh_t s_video_frontend;
 static retro_environment_t s_environ_frontend;
 /* An announcing frame is copied here, not into a buffer the frontend lent.
- * The software present is at most twice 640 across and twice the PAL height. */
-static unsigned char s_crt_frame[1280 * 1024 * 4];
+ * With the option's offsets the largest present is the 1080i row, 1920
+ * across and twice 540 when the mode is interlaced. The preset keeps
+ * native scale, so a 2x present is not asked for. */
+static unsigned char s_crt_frame[1920 * 1080 * 4];
 static void crt_bind_video(void);
 static void crt_bind_environ(void);
 /* The content's name without its extension; empty for shared cards. */
@@ -3142,7 +3144,10 @@ static void update_av_info(void)
 	environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av_info);
 }
 
-/* The same test decides the announce and the lend. The two cannot disagree. */
+/* The present calls update_av_info on this same test. The substitute
+ * follows the flag, which is set before the rate is known to be past
+ * the announce threshold: a move the announce then drops still uses
+ * the core buffer for that one frame, and the next frame asks again. */
 static bool crt_frame_announces(void)
 {
 	return setting_crt_native && (pending_update_av_info || s_crt_av_fresh);
