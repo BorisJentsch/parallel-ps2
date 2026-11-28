@@ -43,6 +43,10 @@ static int s_check, s_check_fail, s_have_prev, s_weave_parity;
 static int s_reload, s_do_reset, s_saw_emulated, s_saw_boot;
 /* Armed for one run: a picture while retro_run is not the caller. */
 static int s_inside, s_in_run;
+/* One lent buffer. An announce takes it back before the frame is forwarded. */
+static int s_lend, s_lend_live, s_announced;
+static unsigned s_lent_frames;
+static unsigned char s_lend_buf[640 * 512 * 4];
 static unsigned s_prev_w, s_prev_h;
 static unsigned char s_prev[640 * 512 * 4];
 /* POSIX dlsym returns an object pointer; copy it as tests/swdraw/main.c does. */
@@ -301,6 +305,18 @@ static void av_video(const void* d, unsigned w, unsigned h, size_t p) {
 		fprintf(stderr, "avtrace: frame outside retro_run\n");
 		s_check_fail = 1;
 	}
+	if (s_lend) {
+		if (d == (const void*)s_lend_buf && !s_lend_live) {
+			fprintf(stderr, "avtrace: lend: picture %u arrived in a taken-back buffer\n", s_run);
+			s_check_fail = 1;
+		} else if (d == (const void*)s_lend_buf) {
+			s_lent_frames++;
+			s_lend_live = 0;
+		} else if (!s_announced) {
+			fprintf(stderr, "avtrace: lend: picture %u had no announce and arrived in the core's own buffer\n", s_run);
+			s_check_fail = 1;
+		}
+	}
 	s_shown++;
 	row = (const unsigned char*)d;
 	s_hash = 2166136261UL;
@@ -363,6 +379,9 @@ static bool av_environment(unsigned cmd, void* data) {
 					s_saw_emulated = 1;
 				if (strstr(payload, "fps 59.9400"))
 					s_saw_boot = 1;
+				s_announced = 1;
+				if (s_lend)
+					s_lend_live = 0;
 				av_emit(s_last_av, &s_got_av, payload);
 				return true;
 			}
@@ -372,6 +391,20 @@ static bool av_environment(unsigned cmd, void* data) {
 			return var->value != NULL;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 			*(bool*)data = false; return true;
+		case RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER:
+			{
+				struct retro_framebuffer* fb;
+				if (!s_lend)
+					return false;
+				fb = (struct retro_framebuffer*)data;
+				if (!fb || fb->width == 0 || fb->height == 0 || fb->width > 640u || fb->height > 512u)
+					return false;
+				fb->data = s_lend_buf;
+				fb->pitch = (size_t)fb->width * 4u;
+				fb->format = RETRO_PIXEL_FORMAT_XRGB8888;
+				s_lend_live = 1;
+				return true;
+			}
 		default: return false;
 	}
 }
@@ -494,6 +527,8 @@ int main(int argc, char** argv) {
 		s_reload = 1;
 	if (av_opt("avtrace_reset"))
 		s_do_reset = 1;
+	if (av_opt("avtrace_lend"))
+		s_lend = 1;
 	if (av_opt("avtrace_inside"))
 		s_inside = 1;
 	if (av_opt("avtrace_check")) {
@@ -559,6 +594,7 @@ int main(int argc, char** argv) {
 		before = s_shown;
 		s_run = before + 1;
 		for (tries = 0; tries < 8 && s_shown == before; tries++) {
+			s_announced = 0;
 			s_in_run = 1;
 			run();
 			s_in_run = 0;
@@ -588,6 +624,7 @@ int main(int argc, char** argv) {
 			before = s_shown;
 			s_run = before + 1;
 			for (tries = 0; tries < 8 && s_shown == before; tries++) {
+				s_announced = 0;
 				s_in_run = 1;
 				run();
 				s_in_run = 0;
@@ -637,6 +674,7 @@ int main(int argc, char** argv) {
 			before = s_shown;
 			s_run = before + 1;
 			for (tries = 0; tries < 8 && s_shown == before; tries++) {
+				s_announced = 0;
 				s_in_run = 1;
 				run();
 				s_in_run = 0;
@@ -655,6 +693,14 @@ int main(int argc, char** argv) {
 	}
 	unload_game();
 	deinit_fn();
+	if (s_lend) {
+		const char* native;
+		native = av_opt("pcsx2_crt_native");
+		if (native && !strcmp(native, "enabled") && s_lent_frames == 0) {
+			fprintf(stderr, "avtrace: lend: no frame arrived in a lent buffer\n");
+			failed = 1;
+		}
+	}
 	if (s_check_fail)
 		failed = 1;
 	return failed;

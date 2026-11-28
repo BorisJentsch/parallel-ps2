@@ -190,6 +190,38 @@ while [ "$n" -le 20 ]; do
 	n=$((n + 1))
 done
 echo "avtrace: crt_switch same ok"
+# A lent buffer is taken back when the rate is announced. The trace
+# is the same file either way. Pitch is the width times four.
+lend_case() {
+	c=$1
+	side=$2
+	frames=$(sed -n 's/^frames \(.*\)/\1/p' "$TMP/$c.meta")
+	d=$(mktemp -d -p "$TMP")
+	if [ "$side" = on ]; then
+		opt="pcsx2_crt_native=enabled;avtrace_lend=1"
+		exp="$DIR/expect/$c.on.txt"
+	else
+		opt="avtrace_lend=1"
+		exp="$DIR/expect/$c.off.txt"
+	fi
+	if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/$c.bin" "$frames" "$opt" \
+		>"$TMP/lend.$c.$side" 2>"$TMP/lend.$c.$side.err"; then
+		echo "avtrace: lend: $c $side failed"
+		cat "$TMP/lend.$c.$side.err"
+		exit 1
+	fi
+	sed 's| null [0-9][0-9]*||; s| last [0-9a-f][0-9a-f]*||' "$TMP/lend.$c.$side" >"$TMP/lend.$c.$side.got"
+	if ! diff -q "$exp" "$TMP/lend.$c.$side.got" >/dev/null; then
+		echo "avtrace: lend: $c $side trace differs"
+		diff -u "$exp" "$TMP/lend.$c.$side.got"
+		exit 1
+	fi
+	echo "avtrace: lend $c $side ok"
+}
+lend_case crt_switch on
+lend_case crt_switch off
+lend_case crt_pal_288p on
+lend_case crt_pal_288p off
 # A second load in this process must announce the emulated rate again.
 d=$(mktemp -d -p "$TMP")
 if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/crt_ntsc_240p.bin" 4 \

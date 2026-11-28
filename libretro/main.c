@@ -114,7 +114,12 @@ bool pending_update_av_info = false;
 static bool s_crt_av_fresh = false;
 static bool s_crt_at_present = false;
 static retro_video_refresh_t s_video_frontend;
+static retro_environment_t s_environ_frontend;
+/* An announcing frame is copied here, not into a buffer the frontend lent.
+ * The software present is at most twice 640 across and twice the PAL height. */
+static unsigned char s_crt_frame[1280 * 1024 * 4];
 static void crt_bind_video(void);
+static void crt_bind_environ(void);
 /* The content's name without its extension; empty for shared cards. */
 static char s_content_name[PCSX2_PATH_MAX];
 const char* host_content_name(void) { return s_content_name; }
@@ -771,6 +776,7 @@ static void check_variables(bool first_run)
 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
 			setting_crt_native = !strcmp(var.value, "enabled");
 		crt_bind_video();
+		crt_bind_environ();
 
 		var.key = "pcsx2_disable_interlace_offset";
 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
@@ -1760,6 +1766,7 @@ void retro_set_environment(retro_environment_t cb)
 	struct retro_core_options_update_display_callback update_display_cb;
 
 	option_config_defaults();
+	s_environ_frontend = cb;
 	environ_cb = cb;
 	environ_cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &no_game);
 
@@ -1780,6 +1787,7 @@ void retro_set_environment(retro_environment_t cb)
 	*/
 	vfs_hybrid_init(environ_cb, NULL);
 #endif
+	crt_bind_environ();
 }
 
 /* The playlist is disk_list.c; inserting and ejecting stays here, where
@@ -3061,9 +3069,12 @@ void retro_unload_game(void)
  *    difference must not rebuild anything. Geometry does not need an announce
  *    at all on the HW-render path - SET_GEOMETRY carries it without a reinit,
  *    which is how the widescreen hint already does it.
- *  - Pause the EE before an announce that does go out, which drains the GS
- *    ring, so no queued work races the frontend's reinit. The frame the EE
- *    had ready is kept for this retro_run to present (MTGSOwner.h). */
+ *  - Pause the EE before an announce that goes out from the start of
+ *    retro_run, which drains the GS ring, so no queued work races the
+ *    frontend's reinit. The frame the EE had ready is kept for this
+ *    retro_run to present (MTGSOwner.h). The option-on announce is inside
+ *    that present. The EE is already held behind the vsync, so the pause
+ *    is not taken there. */
 static void update_av_info(void)
 {
 	struct retro_system_av_info av_info;
@@ -3131,11 +3142,17 @@ static void update_av_info(void)
 	environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av_info);
 }
 
+/* The same test decides the announce and the lend. The two cannot disagree. */
+static bool crt_frame_announces(void)
+{
+	return setting_crt_native && (pending_update_av_info || s_crt_av_fresh);
+}
+
 /* Option on: the rate is read as this frame is delivered, then the
  * frame is forwarded. A null is not a mode's first frame. */
 static void crt_present(const void* data, unsigned width, unsigned height, size_t pitch)
 {
-	if (data && (pending_update_av_info || s_crt_av_fresh))
+	if (data && crt_frame_announces())
 	{
 		s_crt_at_present = true;
 		update_av_info();
@@ -3151,6 +3168,36 @@ static void crt_bind_video(void)
 		video_cb = crt_present;
 	else
 		video_cb = s_video_frontend;
+}
+
+/* An announcing frame is not copied into a buffer the frontend lent.
+ * A frame that does not announce is asked of the frontend as before. */
+static bool crt_environment(unsigned cmd, void* data)
+{
+	if (cmd == RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER && crt_frame_announces())
+	{
+		struct retro_framebuffer* fb;
+
+		fb = (struct retro_framebuffer*)data;
+		if (!fb || fb->width == 0 || fb->height == 0
+			|| (size_t)fb->width * (size_t)fb->height * 4u > sizeof(s_crt_frame))
+			return false;
+		fb->data   = s_crt_frame;
+		fb->pitch  = (size_t)fb->width * 4u;
+		fb->format = RETRO_PIXEL_FORMAT_XRGB8888;
+		return true;
+	}
+	if (!s_environ_frontend)
+		return false;
+	return s_environ_frontend(cmd, data);
+}
+
+static void crt_bind_environ(void)
+{
+	if (setting_crt_native && s_environ_frontend)
+		environ_cb = crt_environment;
+	else if (s_environ_frontend)
+		environ_cb = s_environ_frontend;
 }
 
 void retro_run(void)
