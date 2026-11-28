@@ -115,13 +115,34 @@ same mip_shaded mip_shaded.mt
 # A vsync that misses the core's one-second wedge has to hash the same
 # picture as a run it did not miss. The helper holds the EE thread past
 # that second once the frame loop has started. Linux only: it stops that
-# one thread with ptrace.
+# one thread with ptrace. $RUN is the aarch64 qemu prefix the cases use;
+# the helper is built with the same compiler, so it runs under it too.
 if [ "$(uname -s)" = Linux ]; then
 	${CC:-cc} -std=c89 -pedantic -Wall -Wextra -O2 -D_GNU_SOURCE \
 		-o "$DIR/wedge" "$DIR/wedge.c"
-	if ! timeout 60 "$DIR/wedge" "$DIR/swdraw" "$CORE" block_offset_read; then
-		echo "  FAIL: block_offset_read changed when a vsync was late"
+	# A running VU worker, and the EE blocked in the eventcount, is not
+	# a thread to hold. The parked worker is op 137 (0x89), timeout 0.
+	printf '%s\n' '1' '2 0 0 0' '3 1 128 1' > "$SCRATCH/pick-running"
+	got=$(timeout 10 $RUN "$DIR/wedge" --pick < "$SCRATCH/pick-running")
+	if [ "$got" != "-1" ]; then
+		echo "  FAIL: a running VU worker was chosen to hold (got ${got:-nothing})"
 		failed=1
 	fi
+	printf '%s\n' '1' '2 1 137 0' '3 0 0 0' > "$SCRATCH/pick-parked"
+	got=$(timeout 10 $RUN "$DIR/wedge" --pick < "$SCRATCH/pick-parked")
+	if [ "$got" != "3" ]; then
+		echo "  FAIL: the other thread was not held once the VU worker was parked (got ${got:-nothing})"
+		failed=1
+	fi
+	if ! timeout 5 $RUN "$DIR/wedge" --nostop; then
+		echo "  FAIL: a thread that did not stop was not given up"
+		failed=1
+	fi
+	for c in block_offset_read palette_bilinear_drawn; do
+		if ! timeout 60 $RUN "$DIR/wedge" "$DIR/swdraw" "$CORE" "$c"; then
+			echo "  FAIL: $c changed when a vsync was late"
+			failed=1
+		fi
+	done
 fi
 exit $failed

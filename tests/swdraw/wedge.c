@@ -65,41 +65,73 @@ static int thread_futex(int pid, int tid, unsigned long* op, unsigned long* time
 	return 1;
 }
 
-/* The EE is the thread that is not this process's main thread and not
- * the VU worker. The worker is the one blocked in an untimed futex. */
+/* Which non-main thread to hold.
+ *
+ * The parked VU worker is the thread in an untimed futex whose op is
+ * 0x89 (FUTEX_WAIT_BITSET_PRIVATE, scond_wait). Hold the other non-main
+ * thread only once that worker is the only such park and exactly one
+ * other thread is visible. A worker sampled while it is running, with
+ * the EE blocked in the eventcount (FUTEX_WAIT_PRIVATE, 128), must not
+ * be held: that leaves the EE posting and the picture compare passes
+ * without a late vsync. -1 means the sample does not say. */
+static int pick_hold(int main_tid, const int* tid, const int* kind,
+		const unsigned long* op, const unsigned long* timeout, int n)
+{
+	int i;
+	int parked_n;
+	int other;
+	int other_n;
+	parked_n = 0;
+	other = -1;
+	other_n = 0;
+	for (i = 0; i < n; i++)
+	{
+		if (tid[i] == main_tid || kind[i] < 0)
+			continue;
+		if (kind[i] == 1 && op[i] == 0x89ul && timeout[i] == 0)
+			parked_n++;
+		else
+		{
+			other = tid[i];
+			other_n++;
+		}
+	}
+	if (parked_n == 1 && other_n == 1)
+		return other;
+	return -1;
+}
+
 static int find_ee(int pid)
 {
 	char path[64];
 	DIR* d;
 	struct dirent* e;
-	int running;
-	int other;
+	int tid_a[32];
+	int kind_a[32];
+	unsigned long op_a[32];
+	unsigned long timeout_a[32];
+	int n;
 	int tid;
-	unsigned long op, timeout;
-	int kind;
 	sprintf(path, "/proc/%d/task", pid);
 	d = opendir(path);
 	if (!d)
 		return -1;
-	running = -1;
-	other = -1;
+	n = 0;
 	while ((e = readdir(d)) != NULL)
 	{
 		if (e->d_name[0] < '0' || e->d_name[0] > '9')
 			continue;
+		if (n >= 32)
+			break;
 		tid = atoi(e->d_name);
-		if (tid == pid)
-			continue;
-		kind = thread_futex(pid, tid, &op, &timeout);
-		if (kind == 0)
-			running = tid;
-		else if (kind == 1 && !(op == 0x89ul && timeout == 0))
-			other = tid;
+		op_a[n] = 0;
+		timeout_a[n] = 0;
+		kind_a[n] = thread_futex(pid, tid, &op_a[n], &timeout_a[n]);
+		tid_a[n] = tid;
+		n++;
 	}
 	closedir(d);
-	if (running >= 0)
-		return running;
-	return other;
+	return pick_hold(pid, tid_a, kind_a, op_a, timeout_a, n);
 }
 
 /* Collect the stop, but do not wait forever if it never arrives. */
@@ -113,7 +145,11 @@ static int wait_stopped(int pid, int ee)
 	{
 		r = waitpid(ee, &st, __WALL | WNOHANG);
 		if (r == ee)
-			return 1;
+		{
+			if (WIFSTOPPED(st))
+				return 1;
+			return 0;
+		}
 		r = waitpid(pid, &st, __WALL | WNOHANG);
 		if (r == pid && WIFSTOPPED(st))
 			return 1;
@@ -314,6 +350,56 @@ static int run_case(const char* swdraw, const char* core, const char* casename,
 	return line[0] != 0;
 }
 
+/* One sample on stdin: the main tid, then "tid kind op timeout" rows.
+ * Prints the tid pick_hold would hold, or -1. */
+static int pick_from_stdin(void)
+{
+	int main_tid;
+	int tid[32];
+	int kind[32];
+	unsigned long op[32];
+	unsigned long timeout[32];
+	int n;
+	if (scanf("%d", &main_tid) != 1)
+		return 2;
+	n = 0;
+	while (n < 32 &&
+		scanf("%d %d %lu %lu", &tid[n], &kind[n], &op[n], &timeout[n]) == 4)
+		n++;
+	printf("%d\n", pick_hold(main_tid, tid, kind, op, timeout, n));
+	return 0;
+}
+
+/* A child that is not stopped. wait_stopped has to return, not block. */
+static int nostop(void)
+{
+	pid_t child;
+	int st;
+	child = fork();
+	if (child < 0)
+	{
+		fprintf(stderr, "wedge: fork: %s\n", strerror(errno));
+		return 1;
+	}
+	if (child == 0)
+	{
+		alarm(30);
+		for (;;)
+			pause();
+	}
+	if (wait_stopped(child, child))
+	{
+		fprintf(stderr, "wedge: treated a live thread as stopped\n");
+		kill(child, SIGKILL);
+		waitpid(child, &st, 0);
+		return 1;
+	}
+	printf("wedge: gave up without a stop\n");
+	kill(child, SIGKILL);
+	waitpid(child, &st, 0);
+	return 0;
+}
+
 int main(int argc, char** argv)
 {
 	char plain[512];
@@ -323,6 +409,10 @@ int main(int argc, char** argv)
 	char mark[80];
 	int rc;
 	int perm;
+	if (argc == 2 && strcmp(argv[1], "--pick") == 0)
+		return pick_from_stdin();
+	if (argc == 2 && strcmp(argv[1], "--nostop") == 0)
+		return nostop();
 	if (argc != 4)
 	{
 		fprintf(stderr, "usage: wedge <swdraw> <core> <case>\n");
