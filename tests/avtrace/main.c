@@ -240,6 +240,93 @@ static bool av_environment(unsigned cmd, void* data) {
 		default: return false;
 	}
 }
+static struct retro_core_options_v2* s_crt_opts;
+static void av_crt_fail(const char* actual) {
+	fprintf(stderr, "avtrace: crt_native: expected values disabled, enabled and default disabled\n");
+	fprintf(stderr, "avtrace: crt_native: actual: %s\n", actual);
+}
+static bool av_crt_env(unsigned cmd, void* data) {
+	struct retro_core_options_v2_intl* intl;
+	switch (cmd) {
+	case RETRO_ENVIRONMENT_GET_LOG_INTERFACE:
+		((struct retro_log_callback*)data)->log = av_log;
+		return true;
+	case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+	case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+		*(const char**)data = "/tmp";
+		return true;
+	case RETRO_ENVIRONMENT_GET_LANGUAGE:
+		*(unsigned*)data = RETRO_LANGUAGE_ENGLISH;
+		return true;
+	case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+		*(unsigned*)data = 2;
+		return true;
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
+		s_crt_opts = (struct retro_core_options_v2*)data;
+		return true;
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL:
+		intl = (struct retro_core_options_v2_intl*)data;
+		if (intl)
+			s_crt_opts = intl->us;
+		return true;
+	case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
+	case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT:
+	case RETRO_ENVIRONMENT_SET_DISK_CONTROL_EXT_INTERFACE:
+	case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK:
+		return true;
+	default:
+		return false;
+	}
+}
+static int av_crt_native(const char* core) {
+	AV_HANDLE h;
+	av_set_environment_t* set_environment;
+	av_simple_t *init_fn, *deinit_fn;
+	const struct retro_core_option_v2_definition* d;
+	const char *a, *b, *def;
+	char actual[128];
+	h = av_dlopen(core);
+	if (!h) {
+		av_crt_fail("cannot load the core");
+		return 2;
+	}
+	set_environment = (av_set_environment_t*)av_sym(h, "retro_set_environment");
+	init_fn = (av_simple_t*)av_sym(h, "retro_init");
+	deinit_fn = (av_simple_t*)av_sym(h, "retro_deinit");
+	if (!set_environment || !init_fn || !deinit_fn) {
+		av_crt_fail("the core is missing a libretro export");
+		return 2;
+	}
+	set_environment(av_crt_env);
+	init_fn();
+	d = 0;
+	if (s_crt_opts && s_crt_opts->definitions) {
+		for (d = s_crt_opts->definitions; d->key; d++)
+			if (!strcmp(d->key, "pcsx2_crt_native"))
+				break;
+		if (!d->key)
+			d = 0;
+	}
+	if (!d) {
+		av_crt_fail("pcsx2_crt_native is not advertised");
+		deinit_fn();
+		return 1;
+	}
+	a = d->values[0].value;
+	b = d->values[1].value;
+	def = d->default_value;
+	if (a && b && !d->values[2].value && !strcmp(a, "disabled") && !strcmp(b, "enabled")
+		&& def && !strcmp(def, "disabled")) {
+		printf("avtrace: crt_native ok\n");
+		deinit_fn();
+		return 0;
+	}
+	sprintf(actual, "values %s, %s and default %s",
+		a ? a : "(null)", b ? b : "(null)", def ? def : "(null)");
+	av_crt_fail(actual);
+	deinit_fn();
+	return 1;
+}
 int main(int argc, char** argv) {
 	char bios_path[1100];
 	AV_HANDLE h;
@@ -256,6 +343,8 @@ int main(int argc, char** argv) {
 	char rate[32];
 	unsigned frames, i;
 	int failed;
+	if (argc == 3 && !strcmp(argv[1], "--crt-native"))
+		return av_crt_native(argv[2]);
 	if (argc < 5 || argc > 6) {
 		fprintf(stderr, "usage: avtrace <core> <scratch> <bios> <frames> [key=value;...]\n");
 		return 1;

@@ -67,6 +67,8 @@ if [ ! -f "$CORE" ]; then
 	echo "skip: no core at $CORE (build it, or set LRPS2_CORE)"
 	exit 0
 fi
+# pcsx2_crt_native: values disabled and enabled, default disabled.
+timeout 300 $RUN "$TMP/avtrace" --crt-native "$CORE"
 CASES="present scan_field scan_noninterlaced interlace_frame_fade interlace_field_fade frame_low display_large"
 for c in $CASES; do
 	timeout 300 $RUN "$TMP/swdraw" --bios "$TMP/$c.bin" "$c" >"$TMP/$c.meta"

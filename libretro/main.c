@@ -255,6 +255,7 @@ static bool setting_merge_sprite               = false;
 static bool setting_unscaled_palette_draw      = false;
 static bool setting_force_sprite_position      = false;
 static bool setting_pcrtc_screen_offsets       = false;
+static bool setting_crt_native                 = false;
 static bool setting_disable_interlace_offset   = false;
 static bool setting_shared_memory_cards        = true;
 
@@ -381,6 +382,8 @@ static bool update_option_visibility(void)
 		option_display.key     = "pcsx2_nointerlacing_hint";
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 		option_display.key     = "pcsx2_pcrtc_screen_offsets";
+		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+		option_display.key     = "pcsx2_crt_native";
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 		option_display.key     = "pcsx2_disable_interlace_offset";
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
@@ -720,6 +723,10 @@ static void check_variables(bool first_run)
 				updated = true;
 			}
 		}
+
+		var.key = "pcsx2_crt_native";
+		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+			setting_crt_native = !strcmp(var.value, "enabled");
 
 		var.key = "pcsx2_disable_interlace_offset";
 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
