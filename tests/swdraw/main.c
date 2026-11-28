@@ -2430,8 +2430,11 @@ static void crt_display(unsigned interlace, unsigned mode, unsigned field,
 	frame_draw(0);
 	s_smode1_hi = 0x7;
 	s_smode1_lo = 0x40834504u;
+	/* CMOD is bits 13-14. The word above is CMOD 2; bit 14 is already
+	 * set, so PAL (CMOD 3) is that word with bit 13 set. Adding bit 14
+	 * again carries into EX and leaves CMOD 0. */
 	if (mode == 3)
-		s_smode1_lo = 0x40838504u;
+		s_smode1_lo = 0x40836504u;
 	s_syncv_hi = 0x00C78006u;
 	s_syncv_lo = 0x01A01801u;
 	if (!interlace)
