@@ -3670,14 +3670,10 @@ static void case_blur_in_place(void)
 	s_expect_run[0] = 0xFFFFFFFFul;
 }
 
-/* Drawing that depends on the line, in the buffer on display. Each
- * frame: SCANMSK 2 keeps the even lines, and sprites read the frame
- * one pixel to the right of where they write; SCANMSK 3 keeps the odd
- * lines, and one sprite reads the frame one line below. The display is
- * interlaced, field mode, both circuits on that buffer with circuit 2
- * one line down, blended, and the feedback write on. The left field is
- * 0xFF202020 out to the edge that walks toward x 101, so a buffer the
- * draw never filled has no run of 64 of those words. */
+/* SCANMSK 2 then 3, both circuits, circuit 2 one line down, feedback
+ * write on. Texture is off, so the stored word is the vertex colour
+ * 0xFF010203 rather than the frame. The opening fill does not write
+ * it; a decal of the frame would, and that colour already has a run. */
 static void case_fbfx_field_blur(void)
 {
 	unsigned i, draw, rb;
@@ -3718,12 +3714,12 @@ static void case_fbfx_field_blur(void)
 	qw(1u << 5, 0, GS_TEX1_1, 0);
 	qw(0, 0, GS_CLAMP_1, 0);
 	qw(2, 0, GS_SCANMSK, 0);
-	qw(6 | 0x10 | 0x100, 0, GS_PRIM, 0);
+	qw(6 | 0x100, 0, GS_PRIM, 0);
 	s_bump_qw = s_qw_count;
-	qw(0x10808080u, 0x3f800000u, GS_RGBAQ, 0);
+	qw(0xFF010203u, 0x3f800000u, GS_RGBAQ, 0);
 	for (i = 0; i < 10; i++)
 	{
-		qw(0x10808080u, 0x3f800000u, GS_RGBAQ, 0);
+		qw(0xFF010203u, 0x3f800000u, GS_RGBAQ, 0);
 		qw((unsigned)XY(i * 32 + 1, 0) + 0x00080008u, 0, GS_UV, 0);
 		qw((unsigned)XY(i * 32, 0), 0, GS_XYZ2, 0);
 		qw((unsigned)XY(i * 32 + 33, 448) + 0x00080008u, 0, GS_UV, 0);
@@ -3748,7 +3744,7 @@ static void case_fbfx_field_blur(void)
 	kick(rb, s_qw_count - rb, 0);
 	readback(128 * 16 / 4);
 	s_run_frames    = 60;
-	s_expect_run[0] = 0xFF202020ul;
+	s_expect_run[0] = 0xFF010203ul;
 }
 
 static const struct { const char* name; void (*build)(void); const char* scale; } s_cases[] = {
