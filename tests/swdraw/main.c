@@ -3670,10 +3670,10 @@ static void case_blur_in_place(void)
 	s_expect_run[0] = 0xFFFFFFFFul;
 }
 
-/* SCANMSK 2 then 3, both circuits, circuit 2 one line down, feedback
- * write on. Texture is off, so the stored word is the vertex colour
- * 0xFF010203 rather than the frame. The opening fill does not write
- * it; a decal of the frame would, and that colour already has a run. */
+/* SCANMSK 2 then 3 reads the frame one pixel across and one line down.
+ * Both circuits, circuit 2 one line down, feedback write on. A seven
+ * pixel column of 0xFF010203 is not 64 words. Region clamp holds that
+ * edge so the read copies it left. The vertex colour is not this word. */
 static void case_fbfx_field_blur(void)
 {
 	unsigned i, draw, rb;
@@ -3705,6 +3705,9 @@ static void case_fbfx_field_blur(void)
 	qw(0xFF604020u, 0x3f800000u, GS_RGBAQ, 0);
 	qw((unsigned)XY(40, 100), 0, GS_XYZ2, 0);
 	qw((unsigned)XY(600, 201), 0, GS_XYZ2, 0);
+	qw(0xFF010203u, 0x3f800000u, GS_RGBAQ, 0);
+	qw((unsigned)XY(313, 0), 0, GS_XYZ2, 0);
+	qw((unsigned)XY(320, 448), 0, GS_XYZ2, 0);
 	s_qw[0][0] = (s_qw_count - 1) | 0x8000u;
 	kick(0, s_qw_count, 0);
 	draw = s_qw_count;
@@ -3712,14 +3715,14 @@ static void case_fbfx_field_blur(void)
 	qw(10u << 16, 0, GS_FRAME_1, 0);
 	qw((10u << 14) | (10u << 26) | (1u << 30), 2u | (1u << 2) | (1u << 3), GS_TEX0_1, 0);
 	qw(1u << 5, 0, GS_TEX1_1, 0);
-	qw(0, 0, GS_CLAMP_1, 0);
+	qw(2u | (2u << 2) | (319u << 14), 447u << 2, GS_CLAMP_1, 0);
 	qw(2, 0, GS_SCANMSK, 0);
-	qw(6 | 0x100, 0, GS_PRIM, 0);
+	qw(6 | 0x10 | 0x100, 0, GS_PRIM, 0);
 	s_bump_qw = s_qw_count;
-	qw(0xFF010203u, 0x3f800000u, GS_RGBAQ, 0);
+	qw(0x10808080u, 0x3f800000u, GS_RGBAQ, 0);
 	for (i = 0; i < 10; i++)
 	{
-		qw(0xFF010203u, 0x3f800000u, GS_RGBAQ, 0);
+		qw(0x10808080u, 0x3f800000u, GS_RGBAQ, 0);
 		qw((unsigned)XY(i * 32 + 1, 0) + 0x00080008u, 0, GS_UV, 0);
 		qw((unsigned)XY(i * 32, 0), 0, GS_XYZ2, 0);
 		qw((unsigned)XY(i * 32 + 33, 448) + 0x00080008u, 0, GS_UV, 0);
