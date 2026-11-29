@@ -114,6 +114,22 @@ static void sl_video(const void* d, unsigned w, unsigned h, size_t p)
 				s_hash = ((s_hash ^ row[x]) * 16777619UL) & 0xffffffffUL;
 	}
 }
+/* The wedge test waits until this file exists, which is the moment the
+ * frame loop starts and not the boot before it. Unset on an ordinary run. */
+static void sl_mark_loop(void)
+{
+	const char* path;
+	FILE* f;
+	path = getenv("SWDRAW_MARK");
+	if (!path || !path[0])
+		return;
+	f = fopen(path, "w");
+	if (!f)
+		return;
+	fputc('1', f);
+	fclose(f);
+}
+
 static void sl_audio(int16_t l, int16_t r) { (void)l; (void)r; }
 static size_t sl_audio_batch(const int16_t* d, size_t f) { (void)d; return f; }
 static void sl_poll(void) { }
@@ -155,6 +171,7 @@ static bool sl_environment(unsigned cmd, void* data)
 			else if (!strcmp(var->key, "pcsx2_upscale_multiplier")) var->value = s_opt_scale;
 			else if (!strcmp(var->key, "pcsx2_deinterlace_mode")) var->value = s_opt_deinterlace;
 			else if (!strcmp(var->key, "pcsx2_fastmem"))  var->value = getenv("SWDRAW_FASTMEM");
+			else if (!strcmp(var->key, "pcsx2_crt_native")) var->value = getenv("SWDRAW_CRT");
 			return var->value != NULL;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 			*(bool*)data = false;
@@ -218,13 +235,24 @@ static unsigned sl_emit_store64(unsigned char* rom, unsigned pc, unsigned base,
  * height less one, which the case may change. */
 static unsigned      s_disp_fbw = 10;
 static unsigned      s_disp_dh  = 447;
+static unsigned      s_disp_dy  = 50;      /* DISPLAY DY */
+static unsigned      s_disp_dx  = 636;     /* DISPLAY DX */
+static unsigned      s_disp_magh = 3;      /* DISPLAY MAGH */
 static unsigned      s_smode2   = 1;       /* interlaced */
 static unsigned      s_smode1_hi, s_smode1_lo; /* SMODE1, written when set */
+/* SetGsCrt in the reset program when a case asks: v1 is 2, a0 interlace,
+ * a1 mode, a2 field mode. Left clear, the program is the one it was. */
+static unsigned      s_crt_call;
+static unsigned      s_crt_interlace, s_crt_mode, s_crt_field;
+/* Two later legs, each after a four-vsync wait: 240p, then 480i again. */
+static unsigned      s_crt_switch;
 static unsigned      s_display_off;        /* PMODE 0, DISPFB1 and DISPLAY1 left unset */
 static unsigned      s_pmode = 0xFF25u;    /* RC1, alpha FF */
 static unsigned      s_disp_psm;           /* DISPFB1's (and 2's) format */
 static unsigned      s_circuit2;           /* DISPFB2 and DISPLAY2 as 1's */
 static unsigned      s_disp2_fbp;          /* DISPFB2's base, in 2048-word pages */
+static unsigned      s_disp2_dby;          /* DISPFB2's first line */
+static unsigned      s_extwrite;           /* EXTBUF, EXTDATA, EXTWRITE.WRITE */
 static unsigned      s_fade_step;          /* PMODE.ALP grows by this every vsync, when set */
 /* The kicks from s_loop_kick on run again for as long as the frames do,
  * the word at quadword s_bump_qw in RAM one higher each round, when
@@ -314,6 +342,7 @@ static void ad(unsigned reg, unsigned long hi, unsigned long lo)
 #define GS_XYZF2    0x04
 #define GS_CLAMP_1  0x08
 #define GS_FOGCOL   0x3D
+#define GS_SCANMSK  0x22
 
 #define XY(x, y) ((unsigned long)((x) * 16) | ((unsigned long)((y) * 16) << 16))
 
@@ -2398,6 +2427,66 @@ static void case_step_lines(void)
 	step_close();
 }
 
+/* A shaded triangle on one of the five rasters. Interlaced copies
+ * interlace_fade: SMODE1.CMOD set and SYNCV's front porch odd, SMODE2
+ * INT. Non-interlaced clears that porch bit and SMODE2. PAL is the same
+ * SMODE1 word with CMOD 3, which is the row the CRTC reads as PAL.
+ * Letterbox is the NTSC interlaced case with a short, shifted window. */
+static void crt_display(unsigned interlace, unsigned mode, unsigned field,
+	unsigned dh, unsigned dy)
+{
+	frame_draw(0);
+	s_smode1_hi = 0x7;
+	s_smode1_lo = 0x40834504u;
+	/* CMOD is bits 13-14. The word above is CMOD 2; bit 14 is already
+	 * set, so PAL (CMOD 3) is that word with bit 13 set. Adding bit 14
+	 * again carries into EX and leaves CMOD 0. */
+	if (mode == 3)
+		s_smode1_lo = 0x40836504u;
+	s_syncv_hi = 0x00C78006u;
+	s_syncv_lo = 0x01A01801u;
+	if (!interlace)
+		s_syncv_lo = 0x01A01800u;
+	s_smode2 = interlace | (field << 1);
+	s_disp_dh = dh;
+	s_disp_dy = dy;
+	s_crt_call = 1;
+	s_crt_interlace = interlace;
+	s_crt_mode = mode;
+	s_crt_field = field;
+}
+
+static void case_crt_ntsc_480i(void) { crt_display(1, 2, 0, 447, 50); }
+static void case_crt_ntsc_240p(void) { crt_display(0, 2, 0, 447, 50); }
+static void case_crt_pal_576i(void)  { crt_display(1, 3, 0, 447, 50); }
+static void case_crt_pal_288p(void)  { crt_display(0, 3, 0, 447, 50); }
+static void case_crt_letterbox(void) { crt_display(1, 2, 0, 383, 114); }
+
+/* 480i, four vsyncs, the 240p full grid, four vsyncs, 480i again.
+ * DX, DY, MAGH, DH and the buffer width are the BIOS full grids. */
+static void case_crt_switch(void)
+{
+	frame_draw(0);
+	s_smode1_hi = 0x7;
+	s_smode1_lo = 0x40834504u;
+	s_syncv_hi = 0x00C78006u;
+	s_syncv_lo = 0x01A01801u;
+	s_smode2 = 1;
+	s_disp_dh = 479;
+	s_disp_dy = 34;
+	s_disp_dx = 652;
+	s_disp_magh = 3;
+	s_disp_fbw = 10;
+	s_disp_psm = 1;
+	s_pmode = 0x8046u;
+	s_circuit2 = 1;
+	s_crt_call = 1;
+	s_crt_interlace = 1;
+	s_crt_mode = 2;
+	s_crt_field = 0;
+	s_crt_switch = 1;
+}
+
 /* The scratchpad mapped with a TLB entry ten vsyncs after the frame is
  * drawn, and 64 words stored through it 40 vsyncs later: the stores reach
  * the scratchpad however the machine got there, a state loaded before the
@@ -3581,6 +3670,86 @@ static void case_blur_in_place(void)
 	s_expect_run[0] = 0xFFFFFFFFul;
 }
 
+/* SCANMSK 2 then 3 reads the frame one pixel across and one line down.
+ * Both circuits, circuit 2 one line down, feedback write on. A seven
+ * pixel column of 0xFF010203 is not 64 words. Region clamp holds that
+ * edge so the read copies it left. The vertex colour is not this word. */
+static void case_fbfx_field_blur(void)
+{
+	unsigned i, draw, rb;
+	s_smode1_hi = 0x7;
+	s_smode1_lo = 0x40834504u;
+	s_syncv_hi  = 0x00C78006u;
+	s_syncv_lo  = 0x01A01801u;
+	s_smode2    = 3;
+	s_pmode     = 0x8027u;
+	s_circuit2  = 1;
+	s_disp2_fbp = 0;
+	s_disp2_dby = 1;
+	s_extwrite  = 1;
+	qw(0x8000u, 0x10000000u, 0xEu, 0);
+	qw(1, 0, GS_PRMODECONT, 0);
+	qw(0, 0, GS_XYOFFSET, 0);
+	qw(2047u << 16, 2047u << 16, GS_SCISSOR, 0);
+	qw((1u << 16) | (1u << 17), 0, GS_TEST_1, 0);
+	qw(8u, 1, GS_ZBUF_1, 0);
+	qw(10u << 16, 0, GS_FRAME_1, 0);
+	qw(0, 0, GS_SCANMSK, 0);
+	qw(6, 0, GS_PRIM, 0);
+	qw(0xFF202020u, 0x3f800000u, GS_RGBAQ, 0);
+	qw(0, 0, GS_XYZ2, 0);
+	qw((unsigned)XY(160, 448), 0, GS_XYZ2, 0);
+	qw(0xFF303030u, 0x3f800000u, GS_RGBAQ, 0);
+	qw((unsigned)XY(160, 0), 0, GS_XYZ2, 0);
+	qw((unsigned)XY(640, 448), 0, GS_XYZ2, 0);
+	qw(0xFF604020u, 0x3f800000u, GS_RGBAQ, 0);
+	qw((unsigned)XY(40, 100), 0, GS_XYZ2, 0);
+	qw((unsigned)XY(600, 201), 0, GS_XYZ2, 0);
+	qw(0xFF010203u, 0x3f800000u, GS_RGBAQ, 0);
+	qw((unsigned)XY(313, 0), 0, GS_XYZ2, 0);
+	qw((unsigned)XY(320, 448), 0, GS_XYZ2, 0);
+	s_qw[0][0] = (s_qw_count - 1) | 0x8000u;
+	kick(0, s_qw_count, 0);
+	draw = s_qw_count;
+	qw(0x8000u, 0x10000000u, 0xEu, 0);
+	qw(10u << 16, 0, GS_FRAME_1, 0);
+	qw((10u << 14) | (10u << 26) | (1u << 30), 2u | (1u << 2) | (1u << 3), GS_TEX0_1, 0);
+	qw(1u << 5, 0, GS_TEX1_1, 0);
+	qw(2u | (2u << 2) | (319u << 14), 447u << 2, GS_CLAMP_1, 0);
+	qw(2, 0, GS_SCANMSK, 0);
+	qw(6 | 0x10 | 0x100, 0, GS_PRIM, 0);
+	s_bump_qw = s_qw_count;
+	qw(0x10808080u, 0x3f800000u, GS_RGBAQ, 0);
+	for (i = 0; i < 10; i++)
+	{
+		qw(0x10808080u, 0x3f800000u, GS_RGBAQ, 0);
+		qw((unsigned)XY(i * 32 + 1, 0) + 0x00080008u, 0, GS_UV, 0);
+		qw((unsigned)XY(i * 32, 0), 0, GS_XYZ2, 0);
+		qw((unsigned)XY(i * 32 + 33, 448) + 0x00080008u, 0, GS_UV, 0);
+		qw((unsigned)XY(i * 32 + 32, 448), 0, GS_XYZ2, 0);
+	}
+	qw(3, 0, GS_SCANMSK, 0);
+	qw((unsigned)XY(0, 1) + 0x00080008u, 0, GS_UV, 0);
+	qw(0, 0, GS_XYZ2, 0);
+	qw((unsigned)XY(640, 449) + 0x00080008u, 0, GS_UV, 0);
+	qw((unsigned)XY(640, 448), 0, GS_XYZ2, 0);
+	qw(0, 0, GS_SCANMSK, 0);
+	s_qw[draw][0] = (s_qw_count - draw - 1) | 0x8000u;
+	rb = s_qw_count;
+	qw(4 | 0x8000u, 0x10000000u, 0xEu, 0);
+	qw(10u << 16, 0, GS_BITBLTBUF, 0);
+	qw(0, 0, GS_TRXPOS, 0);
+	qw(128u | (0u << 16), 16, GS_TRXREG, 0);
+	qw(1, 0, GS_TRXDIR, 0);
+	s_loop = 1;
+	s_loop_kick = s_kick_count;
+	kick(draw, rb - draw, 1);
+	kick(rb, s_qw_count - rb, 0);
+	readback(128 * 16 / 4);
+	s_run_frames    = 60;
+	s_expect_run[0] = 0xFF010203ul;
+}
+
 static const struct { const char* name; void (*build)(void); const char* scale; } s_cases[] = {
 	{ "aa1_small",       case_aa1_small,    "1" },
 	{ "stream_ct32",     case_stream_ct32,  "1" },
@@ -3632,6 +3801,8 @@ static const struct { const char* name; void (*build)(void); const char* scale; 
 	{ "depth_narrowed",  case_depth_narrowed, "1" },
 	{ "width_overwritten", case_width_overwritten, "1" },
 	{ "blur_in_place",   case_blur_in_place, "1" },
+	{ "fbfx_field_blur", case_fbfx_field_blur, "1" },
+	{ "fbfx_field_blur_2x", case_fbfx_field_blur, "2" },
 	{ "palette_engulfed", case_palette_engulfed, "1" },
 	{ "block_offset_read", case_block_offset_read, "1" },
 	{ "engulfed_alpha",  case_engulfed_alpha, "1" },
@@ -3694,7 +3865,39 @@ static const struct { const char* name; void (*build)(void); const char* scale; 
 	{ "step_gradients_2x", case_step_gradients, "2" },
 	{ "step_depth",      case_step_depth,    "1" },
 	{ "step_lines",      case_step_lines,    "1" },
+	{ "crt_ntsc_480i",   case_crt_ntsc_480i, "1" },
+	{ "crt_ntsc_240p",   case_crt_ntsc_240p, "1" },
+	{ "crt_pal_576i",    case_crt_pal_576i,  "1" },
+	{ "crt_pal_288p",    case_crt_pal_288p,  "1" },
+	{ "crt_letterbox",   case_crt_letterbox, "1" },
+	{ "crt_switch",      case_crt_switch,    "1" },
 };
+
+/* SetGsCrt, then one NTSC leg. SYNCV is stored before SMODE2: the rate
+ * is sampled on the SMODE2 write, and that sample reads the porch bit. */
+static unsigned sl_emit_crt_leg(unsigned char* rom, unsigned pc,
+	unsigned interlace, unsigned field, unsigned syncv_lo, unsigned smode2,
+	unsigned dh, unsigned dy, unsigned magh, unsigned fbw)
+{
+	unsigned dispfb, disp_hi, disp_lo;
+	dispfb = (fbw << 9) | (1u << 15);
+	disp_hi = 2559u | (dh << 12);
+	disp_lo = 652u | (dy << 12) | (magh << 23);
+	pc = sl_emit(rom, pc, SL_ORI(3, 0, 2));                 /* v1 = SetGsCrt */
+	pc = sl_emit(rom, pc, SL_ORI(4, 0, interlace));         /* a0 */
+	pc = sl_emit(rom, pc, SL_ORI(5, 0, 2));                 /* a1 = NTSC */
+	pc = sl_emit(rom, pc, SL_ORI(6, 0, field));             /* a2 */
+	pc = sl_emit(rom, pc, 0x0000000Cu);                     /* syscall */
+	pc = sl_emit(rom, pc, SL_LUI(8, 0xB200));
+	pc = sl_emit_store64(rom, pc, 8, 0x00, 0, 0x8046u);     /* PMODE, circuit 2 */
+	pc = sl_emit_store64(rom, pc, 8, 0x10, 0x7u, 0x40834504u); /* SMODE1 */
+	pc = sl_emit_store64(rom, pc, 8, 0x60, 0x00C78006u, syncv_lo); /* SYNCV */
+	pc = sl_emit_store64(rom, pc, 8, 0x20, 0, smode2);      /* SMODE2 */
+	pc = sl_emit_store64(rom, pc, 8, 0x70, 0, dispfb);      /* DISPFB1 */
+	pc = sl_emit_store64(rom, pc, 8, 0x80, disp_hi, disp_lo); /* DISPLAY1 */
+	pc = sl_emit_store64(rom, pc, 8, 0x90, 0, dispfb);      /* DISPFB2 */
+	return sl_emit_store64(rom, pc, 8, 0xA0, disp_hi, disp_lo); /* DISPLAY2 */
+}
 
 /* A 4MB image the core's BIOS scan accepts. The reset program turns on a
  * 640x448 interlaced display of read circuit 1, copies the packet to RAM
@@ -3718,11 +3921,53 @@ static int sl_write_bios(const char* path)
 			qw((unsigned)s_ad[i][1], (unsigned)s_ad[i][0], (unsigned)s_ad[i][2], 0);
 		kick(0, s_qw_count, 0);
 	}
+	if (s_crt_switch)
+	{
+		/* The same packet again, four vsyncs before each. The leg is
+		 * written after that wait, so the waited pictures stay the
+		 * mode already on screen. */
+		kick(0, s_qw_count, 4);
+		kick(0, s_qw_count, 4);
+	}
 	for (i = 0; i < s_qw_count; i++)
 		for (k = 0; k < 4; k++)
 			sl_put32(pk + i * 16 + k * 4, s_qw[i][k]);
 
-	pc = sl_emit(rom, 0, SL_LUI(8, 0xB200));                         /* t0 = GS privileged regs */
+	/* A case that asks for SetGsCrt cannot run it in line. Status.ERL
+	 * is set at reset, so the syscall would restart at 0xBFC00000.
+	 * Clear ERL, leave BEV set, and return from the general vector
+	 * 0xBFC00380 by stepping EPC past the syscall. The program itself
+	 * continues at 0x480, past that vector.
+	 *
+	 * The IOP boots this same image at the same address, so it takes
+	 * the syscall too. Its vector is 0xBFC00180, and the return there
+	 * does not load EPC: it jumps to the next word. Without that, the
+	 * IOP never comes back and the EE never leaves the syscall. */
+	pc = 0;
+	if (s_crt_call)
+	{
+		sl_put32(rom + 0x180, 0x40000000u | (8u << 16) | (14u << 11)); /* mfc0 t0, EPC */
+		sl_put32(rom + 0x184, SL_ADDIU(8, 8, 4));
+		sl_put32(rom + 0x188, SL_MTC0(8, 14));                     /* mtc0 t0, EPC */
+		sl_put32(rom + 0x18C, 0x42000010u);                        /* rfe */
+		sl_put32(rom + 0x190, SL_JR(8));
+		sl_put32(rom + 0x194, 0);
+		sl_put32(rom + 0x380, 0x40000000u | (8u << 16) | (14u << 11)); /* mfc0 t0, EPC */
+		sl_put32(rom + 0x384, SL_ADDIU(8, 8, 4));
+		sl_put32(rom + 0x388, SL_MTC0(8, 14));                     /* mtc0 t0, EPC */
+		sl_put32(rom + 0x38C, 0x42000018u);                        /* eret */
+		pc = sl_emit(rom, 0, SL_B((0x480u - 4u) >> 2));
+		pc = sl_emit(rom, pc, 0);
+		pc = 0x480;
+		pc = sl_emit(rom, pc, SL_LUI(8, 0x7040));                  /* ERL clear, BEV set */
+		pc = sl_emit(rom, pc, SL_MTC0(8, 12));
+		pc = sl_emit(rom, pc, SL_ORI(3, 0, 2));                    /* v1 = SetGsCrt */
+		pc = sl_emit(rom, pc, SL_ORI(4, 0, s_crt_interlace));      /* a0 */
+		pc = sl_emit(rom, pc, SL_ORI(5, 0, s_crt_mode));           /* a1 */
+		pc = sl_emit(rom, pc, SL_ORI(6, 0, s_crt_field));          /* a2 */
+		pc = sl_emit(rom, pc, 0x0000000Cu);                        /* syscall */
+	}
+	pc = sl_emit(rom, pc, SL_LUI(8, 0xB200));                         /* t0 = GS privileged regs */
 	pc = sl_emit_store64(rom, pc, 8, 0x00, 0, s_display_off ? 0 : s_pmode); /* PMODE                */
 	if (s_smode1_hi || s_smode1_lo)
 		pc = sl_emit_store64(rom, pc, 8, 0x10, s_smode1_hi, s_smode1_lo); /* SMODE1             */
@@ -3733,13 +3978,25 @@ static int sl_write_bios(const char* path)
 	{
 		pc = sl_emit_store64(rom, pc, 8, 0x70, 0, (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB1 */
 		pc = sl_emit_store64(rom, pc, 8, 0x80, 2559u | (s_disp_dh << 12), /* DISPLAY1            */
-			636u | (50u << 12) | (3u << 23));
+			s_disp_dx | (s_disp_dy << 12) | (s_disp_magh << 23));
 		if (s_circuit2)
 		{
+			if (s_disp2_dby)
+				pc = sl_emit_store64(rom, pc, 8, 0x90, s_disp2_dby << 11, s_disp2_fbp | (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB2, DBY */
+			else
+			/* DBY 0, so this is the store the other cases already emit. */
 			pc = sl_emit_store64(rom, pc, 8, 0x90, 0, s_disp2_fbp | (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB2 */
 			pc = sl_emit_store64(rom, pc, 8, 0xA0, 2559u | (s_disp_dh << 12), /* DISPLAY2        */
-				636u | (50u << 12) | (3u << 23));
+				s_disp_dx | (s_disp_dy << 12) | (s_disp_magh << 23));
 		}
+	}
+	if (s_extwrite)
+	{
+		/* Feedback write from circuit 1's buffer. EXBW is the same
+		 * width the display uses; the window is the 640x448 raster. */
+		pc = sl_emit_store64(rom, pc, 8, 0xB0, 0, s_disp_fbw << 14);
+		pc = sl_emit_store64(rom, pc, 8, 0xC0, 639u | (447u << 12), 0);
+		pc = sl_emit_store64(rom, pc, 8, 0xD0, 0, 1);
 	}
 	/* Copy the quadwords: t3 = ROM source, t4 = RAM destination, t6 = words. */
 	pc = sl_emit(rom, pc, SL_LUI(11, 0xBFC0));
@@ -3803,6 +4060,10 @@ static int sl_write_bios(const char* path)
 			pc = sl_emit(rom, pc, SL_BNE(15, 0, (wait - (pc + 4)) >> 2));
 			pc = sl_emit(rom, pc, 0);
 		}
+		if (s_crt_switch && k == 1)
+			pc = sl_emit_crt_leg(rom, pc, 0, 1, 0x01A01802u, 0, 239, 17, 7, 5);
+		if (s_crt_switch && k == 2)
+			pc = sl_emit_crt_leg(rom, pc, 1, 0, 0x01A01801u, 1, 479, 34, 3, 10);
 		if (s_kick_csr_reset[k])
 		{
 			pc = sl_emit(rom, pc, SL_ORI(9, 0, 0x200));               /* CSR.RESET               */
@@ -3962,6 +4223,8 @@ static int sl_write_bios(const char* path)
 	}
 	pc = sl_emit(rom, pc, SL_B(-1));                                 /* spin                    */
 	sl_emit(rom, pc, 0);
+	if (pc + 4 > 0x1000u)
+		return 0;
 	memcpy(rom + 0x1000, "RESET", 5);  sl_put32(rom + 0x1000 + 12, 0x1000);
 	memcpy(rom + 0x1010, "ROMDIR", 6); sl_put32(rom + 0x1010 + 12, 0x40);
 	memcpy(rom + 0x1020, "ROMVER", 6); sl_put32(rom + 0x1020 + 12, 0x10);
@@ -4001,6 +4264,31 @@ static int sl_state_has_run(retro_serialize_size_t* serialize_size,
 	return run >= 64;
 }
 
+/* One picture. retro_run passes a null frame when the EE has not posted
+ * a vsync within a second, and presents that vsync on a later call.
+ * Counting the null spends one of the run's frames on the picture before
+ * it, so the hash is that earlier picture while the line still says the
+ * run completed. A display that was never set up passes only null frames;
+ * those are the run. */
+static int sl_run_picture(retro_simple_t* run)
+{
+	unsigned before;
+	unsigned tries;
+	if (s_display_off)
+	{
+		run();
+		return 1;
+	}
+	before = s_drawn;
+	tries = 0;
+	while (tries < 8 && s_drawn == before)
+	{
+		run();
+		tries++;
+	}
+	return s_drawn != before;
+}
+
 /* From a savestate taken now, the next SL_REWIND_FRAMES frames are run,
  * the state loaded, and the frames run again: each must hash as it did. */
 #define SL_REWIND_FRAMES 30
@@ -4019,7 +4307,8 @@ static int sl_rewind(retro_simple_t* run, retro_serialize_size_t* serialize_size
 	}
 	for (i = 0; i < SL_REWIND_FRAMES; i++)
 	{
-		run();
+		if (!sl_run_picture(run))
+			return 0;
 		first[i] = s_hash;
 	}
 	if (!unserialize(state, size))
@@ -4030,7 +4319,8 @@ static int sl_rewind(retro_simple_t* run, retro_serialize_size_t* serialize_size
 	}
 	for (i = 0; i < SL_REWIND_FRAMES; i++)
 	{
-		run();
+		if (!sl_run_picture(run))
+			return 0;
 		if (s_hash != first[i])
 		{
 			if (!bad)
@@ -4153,8 +4443,14 @@ int main(int argc, char** argv)
 		fprintf(stderr, "swdraw: retro_load_game failed\n");
 		return 3;
 	}
+	sl_mark_loop();
 	for (frame = 0; frame < s_run_frames; frame++)
-		run();
+		if (!sl_run_picture(run))
+		{
+			fprintf(stderr, "swdraw: %s: no picture for frame %d\n",
+				s_cases[c].name, frame);
+			return 4;
+		}
 	/* The loop's page write-protected, as a recompiler leaves a page it
 	 * compiled from: the arm64 EE is interpreted until a game runs, so
 	 * here that is done by hand. */
@@ -4188,7 +4484,12 @@ int main(int argc, char** argv)
 		}
 		reset();
 		for (frame = 0; frame < s_run_frames; frame++)
-			run();
+			if (!sl_run_picture(run))
+			{
+				fprintf(stderr, "swdraw: %s: no picture for frame %d after the reset\n",
+					s_cases[c].name, frame);
+				return 4;
+			}
 		if (s_hash != before)
 		{
 			fprintf(stderr, "swdraw: %s: the picture after the reset is %08lx, was %08lx\n",
@@ -4203,6 +4504,44 @@ int main(int argc, char** argv)
 				s_cases[c].name, s_expect_run[i]);
 			return 5;
 		}
+	/* The GS block of a state taken now, before the core is shut down.
+	 * Only when asked: an ordinary run prints the picture line alone. */
+	{
+		const char* gs_req = getenv("SWDRAW_GS_HASH");
+		if (gs_req && gs_req[0])
+		{
+			size_t (*gs_block)(size_t*);
+			size_t size, off, len, i;
+			unsigned char* p;
+			unsigned long gh;
+			gs_block = (size_t (*)(size_t*))sl_sym(h, "ps2_audit_gs_block");
+			if (!gs_block)
+			{
+				fprintf(stderr, "swdraw: core is missing ps2_audit_gs_block\n");
+				return 2;
+			}
+			size = serialize_size();
+			p = size ? (unsigned char*)malloc(size) : NULL;
+			if (!p || !serialize(p, size))
+			{
+				free(p);
+				fprintf(stderr, "swdraw: %s: no state at the end\n", s_cases[c].name);
+				return 8;
+			}
+			off = gs_block(&len);
+			if (len == 0 || off > size || len > size - off)
+			{
+				free(p);
+				fprintf(stderr, "swdraw: %s: GS block is not in the state\n", s_cases[c].name);
+				return 8;
+			}
+			gh = 2166136261UL;
+			for (i = 0; i < len; i++)
+				gh = ((gh ^ p[off + i]) * 16777619UL) & 0xffffffffUL;
+			free(p);
+			printf("swdraw-crt: %s gs %08lx\n", s_cases[c].name, gh);
+		}
+	}
 	unload_game();
 	deinit_fn();
 
@@ -4212,6 +4551,20 @@ int main(int argc, char** argv)
 		fprintf(stderr, "swdraw: %s: no frame was drawn\n", s_cases[c].name);
 		return 4;
 	}
-	printf("swdraw: %s ok, %u frames, last %08lx\n", s_cases[c].name, s_frames, s_hash);
+	/* The count is the pictures asked for. A null stand-in is not one of
+	 * them, so a late vsync does not move the count or the hash. A
+	 * display that was never set up has only the stand-ins. */
+	{
+		const char* crt = getenv("SWDRAW_CRT");
+		/* The picture compare keeps lines that start with "swdraw:". */
+		if (crt && !strcmp(crt, "enabled"))
+		{
+			printf("swdraw-crt: %s ok, %u frames, last %08lx\n", s_cases[c].name,
+				s_display_off ? s_frames : s_drawn, s_hash);
+			return 0;
+		}
+	}
+	printf("swdraw: %s ok, %u frames, last %08lx\n", s_cases[c].name,
+		s_display_off ? s_frames : s_drawn, s_hash);
 	return 0;
 }

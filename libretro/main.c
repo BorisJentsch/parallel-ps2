@@ -108,6 +108,20 @@ bool               host_option_fast_boot(void) { return s_option_fast_boot; }
 const char*        host_option_memcard_path(void) { return s_option_memcards; }
 
 bool pending_update_av_info = false;
+/* A later load or a reset publishes again even when the rate matches.
+ * The announce itself waits for the frame: the flag is set on the
+ * SMODE1 write, and the rate is right only after SYNCV and SMODE2. */
+static bool s_crt_av_fresh = false;
+static bool s_crt_at_present = false;
+static retro_video_refresh_t s_video_frontend;
+static retro_environment_t s_environ_frontend;
+/* An announcing frame is copied here, not into a buffer the frontend lent.
+ * With the option's offsets the largest present is the 1080i row, 1920
+ * across and twice 540 when the mode is interlaced. The preset keeps
+ * native scale, so a 2x present is not asked for. */
+static unsigned char s_crt_frame[1920 * 1080 * 4];
+static void crt_bind_video(void);
+static void crt_bind_environ(void);
 /* The content's name without its extension; empty for shared cards. */
 static char s_content_name[PCSX2_PATH_MAX];
 const char* host_content_name(void) { return s_content_name; }
@@ -255,6 +269,7 @@ static bool setting_merge_sprite               = false;
 static bool setting_unscaled_palette_draw      = false;
 static bool setting_force_sprite_position      = false;
 static bool setting_pcrtc_screen_offsets       = false;
+static bool setting_crt_native                 = false;
 static bool setting_disable_interlace_offset   = false;
 static bool setting_shared_memory_cards        = true;
 
@@ -382,6 +397,8 @@ static bool update_option_visibility(void)
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 		option_display.key     = "pcsx2_pcrtc_screen_offsets";
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
+		option_display.key     = "pcsx2_crt_native";
+		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 		option_display.key     = "pcsx2_disable_interlace_offset";
 		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &option_display);
 
@@ -485,6 +502,42 @@ static bool is_software_sw_setting(const char* s)
 static bool renderer_is(const char* name)
 {
 	return !strcmp(setting_renderer, name);
+}
+
+/* Each option write runs only when that option itself changed, so
+ * turning this one off has to put the four fields back. Software (SW)
+ * with it on is weave, screen offsets, no anti-blur, native scale. */
+static bool crt_native_preset(void)
+{
+	GSInterlaceMode interlace;
+	bool offsets, antiblur, on;
+	float upscale;
+
+	on = setting_crt_native && is_software_sw_setting(setting_renderer);
+	if (on)
+	{
+		interlace = GS_INTERLACE_WEAVE_TFF;
+		offsets = true;
+		antiblur = false;
+		upscale = 1.0f;
+	}
+	else
+	{
+		interlace = (GSInterlaceMode)setting_deinterlace_mode;
+		offsets = setting_pcrtc_screen_offsets;
+		antiblur = setting_pcrtc_antiblur;
+		upscale = (float)setting_upscale_multiplier;
+	}
+	if (s_option_config.GS.InterlaceMode == interlace &&
+		s_option_config.GS.PCRTCOffsets == offsets &&
+		s_option_config.GS.PCRTCAntiBlur == antiblur &&
+		s_option_config.GS.UpscaleMultiplier == upscale)
+		return false;
+	s_option_config.GS.InterlaceMode = interlace;
+	s_option_config.GS.PCRTCOffsets = offsets;
+	s_option_config.GS.PCRTCAntiBlur = antiblur;
+	s_option_config.GS.UpscaleMultiplier = upscale;
+	return true;
 }
 
 /* The HDD image: DEV9hdd.chd or DEV9hdd.vhd when the user put one there
@@ -720,6 +773,12 @@ static void check_variables(bool first_run)
 				updated = true;
 			}
 		}
+
+		var.key = "pcsx2_crt_native";
+		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+			setting_crt_native = !strcmp(var.value, "enabled");
+		crt_bind_video();
+		crt_bind_environ();
 
 		var.key = "pcsx2_disable_interlace_offset";
 		if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
@@ -1670,6 +1729,9 @@ static void check_variables(bool first_run)
 		}
 	}
 
+	if (crt_native_preset())
+		updated = true;
+
 	update_option_visibility();
 
 	if (!first_run && updated)
@@ -1690,7 +1752,11 @@ void vk_libretro_set_hwrender_interface(struct retro_hw_render_interface_vulkan 
 #endif
 
 void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { batch_cb = cb; }
-void retro_set_video_refresh(retro_video_refresh_t cb) { video_cb = cb; }
+void retro_set_video_refresh(retro_video_refresh_t cb)
+{
+	s_video_frontend = cb;
+	crt_bind_video();
+}
 /* The core only ever uses batch_cb (audio_queue.h). The libretro API
  * still requires this symbol to exist, so accept the callback and
  * discard. */
@@ -1702,6 +1768,7 @@ void retro_set_environment(retro_environment_t cb)
 	struct retro_core_options_update_display_callback update_display_cb;
 
 	option_config_defaults();
+	s_environ_frontend = cb;
 	environ_cb = cb;
 	environ_cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &no_game);
 
@@ -1722,6 +1789,7 @@ void retro_set_environment(retro_environment_t cb)
 	*/
 	vfs_hybrid_init(environ_cb, NULL);
 #endif
+	crt_bind_environ();
 }
 
 /* The playlist is disk_list.c; inserting and ejecting stays here, where
@@ -1902,9 +1970,17 @@ void retro_get_system_av_info(struct retro_system_av_info* info)
 		info->geometry.base_height *= upscale_mul;
 	}
 
-	/* Max always at PAL height to prevent video reinits */
+	/* Fixed at load: the frontend cannot grow this buffer later.
+	 * 720 by 576 holds the overscan raster (711 wide, PAL interlaced
+	 * 576 tall) with the CRT option on or off. An upscale that is
+	 * already larger keeps that size, so a later mode does not
+	 * rebuild the video driver. */
 	info->geometry.max_width  = info->geometry.base_width;
 	info->geometry.max_height = 512 * upscale_mul;
+	if (info->geometry.max_width < 720)
+		info->geometry.max_width = 720;
+	if (info->geometry.max_height < 576)
+		info->geometry.max_height = 576;
 
 	/* The VR eyes side by side (GSVR.h): two frames across, on the
 	 * contexts whose devices make them. */
@@ -1937,7 +2013,10 @@ void retro_get_system_av_info(struct retro_system_av_info* info)
 
 	gs_vr_aspect = info->geometry.aspect_ratio;
 
-	info->timing.fps         = (retro_get_region() == RETRO_REGION_NTSC) ? (60.0f / 1.001f) : 50.0f;
+	if (setting_crt_native)
+		info->timing.fps = GetVerticalFrequencyMilliHz() / 1000.0;
+	else
+		info->timing.fps         = (retro_get_region() == RETRO_REGION_NTSC) ? (60.0f / 1.001f) : 50.0f;
 	info->timing.sample_rate = 48000;
 }
 
@@ -1946,7 +2025,9 @@ void retro_reset(void)
 	cpu_thread_pause();
 	vm_reset();
 	/* The frame and the audio the EE had ready are the old machine's.
-	 * The next retro_run starts the new one. */
+	 * The next retro_run starts the new one. Its first frame publishes
+	 * the settled rate again. */
+	s_crt_av_fresh = true;
 	mtgs_pending.pending = 0;
 	audio_queue_discard();
 }
@@ -2638,6 +2719,7 @@ bool retro_load_game(const struct retro_game_info* game)
 	const char* system_base = NULL;
 	int format;
 
+	s_crt_av_fresh = true;
 	option_config_defaults();
 	/* No disc, no ELF, the source by the file name, fast boot by the
 	 * option, until set below. */
@@ -2997,9 +3079,12 @@ void retro_unload_game(void)
  *    difference must not rebuild anything. Geometry does not need an announce
  *    at all on the HW-render path - SET_GEOMETRY carries it without a reinit,
  *    which is how the widescreen hint already does it.
- *  - Pause the EE before an announce that does go out, which drains the GS
- *    ring, so no queued work races the frontend's reinit. The frame the EE
- *    had ready is kept for this retro_run to present (MTGSOwner.h). */
+ *  - Pause the EE before an announce that goes out from the start of
+ *    retro_run, which drains the GS ring, so no queued work races the
+ *    frontend's reinit. The frame the EE had ready is kept for this
+ *    retro_run to present (MTGSOwner.h). The option-on announce is inside
+ *    that present. The EE is already held behind the vsync, so the pause
+ *    is not taken there. */
 static void update_av_info(void)
 {
 	struct retro_system_av_info av_info;
@@ -3015,14 +3100,26 @@ static void update_av_info(void)
 	bool timing_changed;
 	bool geometry_changed;
 	bool max_changed;
+
+	if (setting_crt_native && s_crt_av_fresh)
+	{
+		have_last = false;
+		s_crt_av_fresh = false;
+	}
+
 	retro_get_system_av_info(&av_info);
 	pending_update_av_info = false;
 
 
 	hw_vulkan = (hw_render.context_type == RETRO_HW_CONTEXT_VULKAN);
-	timing_changed = !have_last
-		|| fabs(av_info.timing.fps - last_fps) > 0.25
-		|| av_info.timing.sample_rate != last_sample_rate;
+	if (setting_crt_native)
+		timing_changed = !have_last
+			|| fabs(av_info.timing.fps - last_fps) > 0.001
+			|| av_info.timing.sample_rate != last_sample_rate;
+	else
+		timing_changed = !have_last
+			|| fabs(av_info.timing.fps - last_fps) > 0.25
+			|| av_info.timing.sample_rate != last_sample_rate;
 	geometry_changed = !have_last
 		|| av_info.geometry.base_width != last_width
 		|| av_info.geometry.base_height != last_height
@@ -3048,10 +3145,72 @@ static void update_av_info(void)
 		return;
 	}
 
-	if (hw_vulkan && mtgs_is_open())
+	/* At the present the EE is already held behind this vsync. */
+	if (hw_vulkan && mtgs_is_open() && !s_crt_at_present)
 		cpu_thread_pause();
 
 	environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av_info);
+}
+
+/* The present calls update_av_info on this same test. The substitute
+ * follows the flag, which is set before the rate is known to be past
+ * the announce threshold: a move the announce then drops still uses
+ * the core buffer for that one frame, and the next frame asks again. */
+static bool crt_frame_announces(void)
+{
+	return setting_crt_native && (pending_update_av_info || s_crt_av_fresh);
+}
+
+/* Option on: the rate is read as this frame is delivered, then the
+ * frame is forwarded. A null is not a mode's first frame. */
+static void crt_present(const void* data, unsigned width, unsigned height, size_t pitch)
+{
+	if (data && crt_frame_announces())
+	{
+		s_crt_at_present = true;
+		update_av_info();
+		s_crt_at_present = false;
+	}
+	if (s_video_frontend)
+		s_video_frontend(data, width, height, pitch);
+}
+
+static void crt_bind_video(void)
+{
+	if (setting_crt_native && s_video_frontend)
+		video_cb = crt_present;
+	else
+		video_cb = s_video_frontend;
+}
+
+/* An announcing frame is not copied into a buffer the frontend lent.
+ * A frame that does not announce is asked of the frontend as before. */
+static bool crt_environment(unsigned cmd, void* data)
+{
+	if (cmd == RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER && crt_frame_announces())
+	{
+		struct retro_framebuffer* fb;
+
+		fb = (struct retro_framebuffer*)data;
+		if (!fb || fb->width == 0 || fb->height == 0
+			|| (size_t)fb->width * (size_t)fb->height * 4u > sizeof(s_crt_frame))
+			return false;
+		fb->data   = s_crt_frame;
+		fb->pitch  = (size_t)fb->width * 4u;
+		fb->format = RETRO_PIXEL_FORMAT_XRGB8888;
+		return true;
+	}
+	if (!s_environ_frontend)
+		return false;
+	return s_environ_frontend(cmd, data);
+}
+
+static void crt_bind_environ(void)
+{
+	if (setting_crt_native && s_environ_frontend)
+		environ_cb = crt_environment;
+	else if (s_environ_frontend)
+		environ_cb = s_environ_frontend;
 }
 
 void retro_run(void)
@@ -3065,7 +3224,7 @@ void retro_run(void)
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
 		check_variables(false);
 
-	if (pending_update_av_info)
+	if (pending_update_av_info && !setting_crt_native)
 		update_av_info();
 
 	pad_input_update();
@@ -3154,6 +3313,20 @@ size_t retro_serialize_size(void)
 	return size;
 }
 
+/* Offset and length of the GS block in the last state this session
+ * wrote. Same kind of test export as ps2_audit_*. Zero until a state
+ * has been written. */
+static size_t s_gs_block_off;
+static size_t s_gs_block_len;
+
+PS2_AUDIT_EXPORT
+size_t ps2_audit_gs_block(size_t* len)
+{
+	if (len)
+		*len = s_gs_block_len;
+	return s_gs_block_off;
+}
+
 /* Writes the whole machine into dst, size bytes, the size
  * retro_serialize_size() gives: the emulator's blocks from the start,
  * the extension block (state_ext.h) in the last bytes with the USB block
@@ -3213,6 +3386,8 @@ static bool state_write(void* dst, size_t size)
 
 	if (!SaveState_IsOkay(saveme))
 		return false;
+	s_gs_block_len = (size_t)fP.size;
+	s_gs_block_off = (size_t)saveme->idx - s_gs_block_len;
 	memset((u8 *)dst + saveme->idx, 0, size - ext - usb - fw - (size_t)saveme->idx);
 	FWStateWrite((u8 *)dst + size - ext - usb - fw);
 	USBStateWrite((u8 *)dst + size - ext - usb);
