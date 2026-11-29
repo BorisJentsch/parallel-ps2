@@ -249,7 +249,7 @@ if ! timeout 300 $RUN "$TMP/avtrace" "$CORE" "$d" "$TMP/present.bin" "$frames" \
 	cat "$TMP/wide.err" "$TMP/wide.trace"
 	exit 1
 fi
-if ! grep -Eq '^av0 base 640x448 max 640x512 aspect 1\.7778 fps 59\.9401 rate 48000$' "$TMP/wide.trace"; then
+if ! grep -Eq '^av0 base 640x448 max 720x576 aspect 1\.7778 fps 59\.9401 rate 48000$' "$TMP/wide.trace"; then
 	echo "avtrace: geometry: av0 aspect is not 1.7778"
 	cat "$TMP/wide.trace"
 	exit 1
@@ -260,3 +260,35 @@ if ! grep -Eq '^pic [0-9]+ geometry 640x448 aspect 1\.7778$' "$TMP/wide.trace"; 
 	exit 1
 fi
 echo "avtrace: geometry ok"
+# The reported maximum holds a 711-wide frame and a 576-tall PAL
+# overscan frame, with the option off and on. Base stays 640x448 NTSC
+# and 640x512 PAL. These traces are the runs above.
+av_max_line() {
+	label=$1
+	file=$2
+	pattern=$3
+	want_bw=$4
+	want_bh=$5
+	line=$(grep -E "$pattern" "$file" | head -n 1 || true)
+	if [ -z "$line" ]; then
+		echo "avtrace: max: $label: no line"
+		return 1
+	fi
+	set -- $(printf '%s\n' "$line" | sed -n 's/.*base \([0-9][0-9]*\)x\([0-9][0-9]*\) max \([0-9][0-9]*\)x\([0-9][0-9]*\).*/\1 \2 \3 \4/p')
+	bw=$1
+	bh=$2
+	mw=$3
+	mh=$4
+	if [ -z "$mw" ] || [ "$bw" != "$want_bw" ] || [ "$bh" != "$want_bh" ] \
+		|| [ "$mw" -lt 720 ] || [ "$mh" -lt 576 ] || [ "$mw" -lt 711 ]; then
+		echo "avtrace: max: $label: base ${bw}x${bh} max ${mw}x${mh}, expected base ${want_bw}x${want_bh} and max at least 720x576 (a 711-wide frame and a 576-tall frame fit)"
+		return 1
+	fi
+	return 0
+}
+av_max_line "option off NTSC" "$TMP/present.trace" '^av0 ' 640 448 \
+	&& av_max_line "option on NTSC" "$TMP/crt_ntsc_480i.on.trace" '^av0 ' 640 448 \
+	&& av_max_line "option off PAL" "$TMP/crt_pal_576i.trace" '^pic 2 avinfo ' 640 512 \
+	&& av_max_line "option on PAL" "$TMP/crt_pal_576i.on.trace" '^pic 1 avinfo ' 640 512 \
+	|| exit 1
+echo "avtrace: max ok"

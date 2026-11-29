@@ -1970,9 +1970,17 @@ void retro_get_system_av_info(struct retro_system_av_info* info)
 		info->geometry.base_height *= upscale_mul;
 	}
 
-	/* Max always at PAL height to prevent video reinits */
+	/* Fixed at load: the frontend cannot grow this buffer later.
+	 * 720 by 576 holds the overscan raster (711 wide, PAL interlaced
+	 * 576 tall) with the CRT option on or off. An upscale that is
+	 * already larger keeps that size, so a later mode does not
+	 * rebuild the video driver. */
 	info->geometry.max_width  = info->geometry.base_width;
 	info->geometry.max_height = 512 * upscale_mul;
+	if (info->geometry.max_width < 720)
+		info->geometry.max_width = 720;
+	if (info->geometry.max_height < 576)
+		info->geometry.max_height = 576;
 
 	/* The VR eyes side by side (GSVR.h): two frames across, on the
 	 * contexts whose devices make them. */
