@@ -37,7 +37,9 @@ esac
 if [ "${1:-}" = --one ]; then
 	c=${2%%:*}
 	t=${2#*:}
-	if [ "$t" = "$2" ]; then t=""; out="$SCRATCH/$c.out"; else out="$SCRATCH/$c.mt.out"; fi
+	suffix=""
+	if [ -n "${SWDRAW_CRT:-}" ]; then suffix=".crt"; fi
+	if [ "$t" = "$2" ]; then t=""; out="$SCRATCH/$c$suffix.out"; else out="$SCRATCH/$c$suffix.mt.out"; fi
 	d=$(mktemp -d "$SCRATCH/run.XXXXXX")
 	if ! timeout $LIMIT $RUN "$DIR/swdraw" "$CORE" "$d" "$c" $t > "$out" 2>&1; then
 		: > "$out.fail"
@@ -59,10 +61,14 @@ fi
 SCRATCH=$(mktemp -d)
 trap 'rm -rf "$SCRATCH"' EXIT
 failed=0
+# The picture line stays "swdraw:" unless the option is on. The GS-block
+# line is printed only when this is set, under "swdraw-crt:".
+unset SWDRAW_CRT
+export SWDRAW_GS_HASH=1
 
 JOBS=${SWDRAW_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}
 CASES="aa1_small aa1_triangle aa1_triangle_2x aa1_line aa1_line_2x mip_tw8 mip_tw11 mip_tw11_2x \
-	display_large display_large_2x frame_ct32 frame_after_t4 frame_ct32_2x frame_after_t4_2x copy_then_upload readback_t4hh dest_alpha many_copies upload_short upload_whole upload_split upload_clut_between upload_busy upload_busy_blocks many_textures many_textures_loop readback_parts column_passes alpha_under_depth alpha_under_depth_wide alpha_under_depth_strip alpha_under_depth_big mip_shaded alpha_dirtied_parked depth_narrowed width_overwritten blur_in_place palette_engulfed block_offset_read engulfed_alpha palette_bilinear palette_bilinear_drawn palette_shaded big_triangles culled_strip culled_fan many_sprites present points nine_frames fb_wrap uv_huge offset_reload vram_wrap_read frame_on_depth dirty_whole_target wrap_gradient depth_texture_far move_width_change frame_on_depth32 depth_states shuffle_left_of_offset split_clear_no_display frame_low frame_low_odd frame_low_odd_2x \
+	display_large display_large_2x frame_ct32 frame_after_t4 frame_ct32_2x frame_after_t4_2x copy_then_upload readback_t4hh dest_alpha many_copies upload_short upload_whole upload_split upload_clut_between upload_busy upload_busy_blocks many_textures many_textures_loop readback_parts column_passes alpha_under_depth alpha_under_depth_wide alpha_under_depth_strip alpha_under_depth_big mip_shaded alpha_dirtied_parked depth_narrowed width_overwritten blur_in_place fbfx_field_blur fbfx_field_blur_2x palette_engulfed block_offset_read engulfed_alpha palette_bilinear palette_bilinear_drawn palette_shaded big_triangles culled_strip culled_fan many_sprites present points nine_frames fb_wrap uv_huge offset_reload vram_wrap_read frame_on_depth dirty_whole_target wrap_gradient depth_texture_far move_width_change frame_on_depth32 depth_states shuffle_left_of_offset split_clear_no_display frame_low frame_low_odd frame_low_odd_2x \
 	gif_nloop_past_data dual_blend date_no_depth_full t4_from_target t4_from_target_page t4_from_target_shaded texture_rewind draw_once \
 	feedback_chain feedback_own_pixel feedback_runs \
 	ram_code_rewind ram_code_reset"
@@ -90,6 +96,47 @@ for c in $MT; do
 	if [ -f "$SCRATCH/$c.mt.out.fail" ]; then
 		cat "$SCRATCH/$c.mt.out"
 		echo "  FAIL: $c on four rasterizers"
+		failed=1
+	fi
+done
+
+# The same cases again with the option on. A case's own checks still
+# have to pass, and the GS block has to hash the same as the run above.
+export SWDRAW_CRT=enabled
+{
+	for c in $CASES; do echo "$c"; done
+	for c in $MT; do echo "$c:3"; done
+} | xargs -P "$JOBS" -I{} sh "$DIR/build.sh" --one {}
+unset SWDRAW_CRT
+
+gs_of() {
+	sed -n "s/^swdraw-crt: $2 gs \([0-9a-f]*\)\$/\1/p" "$1" | head -n 1
+}
+for c in $CASES; do
+	if [ -f "$SCRATCH/$c.crt.out.fail" ]; then
+		cat "$SCRATCH/$c.crt.out"
+		echo "  FAIL: $c"
+		failed=1
+		continue
+	fi
+	off=$(gs_of "$SCRATCH/$c.out" "$c")
+	on=$(gs_of "$SCRATCH/$c.crt.out" "$c")
+	if [ -z "$off" ] || [ "$off" != "$on" ]; then
+		echo "  FAIL: $c GS block differs"
+		failed=1
+	fi
+done
+for c in $MT; do
+	if [ -f "$SCRATCH/$c.crt.mt.out.fail" ]; then
+		cat "$SCRATCH/$c.crt.mt.out"
+		echo "  FAIL: $c on four rasterizers"
+		failed=1
+		continue
+	fi
+	off=$(gs_of "$SCRATCH/$c.mt.out" "$c")
+	on=$(gs_of "$SCRATCH/$c.crt.mt.out" "$c")
+	if [ -z "$off" ] || [ "$off" != "$on" ]; then
+		echo "  FAIL: $c GS block differs on four rasterizers"
 		failed=1
 	fi
 done

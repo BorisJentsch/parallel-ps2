@@ -171,6 +171,7 @@ static bool sl_environment(unsigned cmd, void* data)
 			else if (!strcmp(var->key, "pcsx2_upscale_multiplier")) var->value = s_opt_scale;
 			else if (!strcmp(var->key, "pcsx2_deinterlace_mode")) var->value = s_opt_deinterlace;
 			else if (!strcmp(var->key, "pcsx2_fastmem"))  var->value = getenv("SWDRAW_FASTMEM");
+			else if (!strcmp(var->key, "pcsx2_crt_native")) var->value = getenv("SWDRAW_CRT");
 			return var->value != NULL;
 		case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
 			*(bool*)data = false;
@@ -250,6 +251,8 @@ static unsigned      s_pmode = 0xFF25u;    /* RC1, alpha FF */
 static unsigned      s_disp_psm;           /* DISPFB1's (and 2's) format */
 static unsigned      s_circuit2;           /* DISPFB2 and DISPLAY2 as 1's */
 static unsigned      s_disp2_fbp;          /* DISPFB2's base, in 2048-word pages */
+static unsigned      s_disp2_dby;          /* DISPFB2's first line */
+static unsigned      s_extwrite;           /* EXTBUF, EXTDATA, EXTWRITE.WRITE */
 static unsigned      s_fade_step;          /* PMODE.ALP grows by this every vsync, when set */
 /* The kicks from s_loop_kick on run again for as long as the frames do,
  * the word at quadword s_bump_qw in RAM one higher each round, when
@@ -339,6 +342,7 @@ static void ad(unsigned reg, unsigned long hi, unsigned long lo)
 #define GS_XYZF2    0x04
 #define GS_CLAMP_1  0x08
 #define GS_FOGCOL   0x3D
+#define GS_SCANMSK  0x22
 
 #define XY(x, y) ((unsigned long)((x) * 16) | ((unsigned long)((y) * 16) << 16))
 
@@ -3666,6 +3670,87 @@ static void case_blur_in_place(void)
 	s_expect_run[0] = 0xFFFFFFFFul;
 }
 
+/* Drawing that depends on the line, in the buffer on display. Each
+ * frame: SCANMSK 2 keeps the even lines, and sprites read the frame
+ * one pixel to the right of where they write; SCANMSK 3 keeps the odd
+ * lines, and one sprite reads the frame one line below. The display is
+ * interlaced, field mode, both circuits on that buffer with circuit 2
+ * one line down, blended, and the feedback write on. The left field is
+ * 0xFF202020 out to the edge that walks toward x 101, so a buffer the
+ * draw never filled has no run of 64 of those words. */
+static void case_fbfx_field_blur(void)
+{
+	unsigned i, draw, rb;
+	s_smode1_hi = 0x7;
+	s_smode1_lo = 0x40834504u;
+	s_syncv_hi  = 0x00C78006u;
+	s_syncv_lo  = 0x01A01801u;
+	s_smode2    = 3;
+	s_pmode     = 0x8027u;
+	s_circuit2  = 1;
+	s_disp2_fbp = 0;
+	s_disp2_dby = 1;
+	s_extwrite  = 1;
+	qw(0x8000u, 0x10000000u, 0xEu, 0);
+	qw(1, 0, GS_PRMODECONT, 0);
+	qw(0, 0, GS_XYOFFSET, 0);
+	qw(2047u << 16, 2047u << 16, GS_SCISSOR, 0);
+	qw((1u << 16) | (1u << 17), 0, GS_TEST_1, 0);
+	qw(8u, 1, GS_ZBUF_1, 0);
+	qw(10u << 16, 0, GS_FRAME_1, 0);
+	qw(0, 0, GS_SCANMSK, 0);
+	qw(6, 0, GS_PRIM, 0);
+	qw(0xFF202020u, 0x3f800000u, GS_RGBAQ, 0);
+	qw(0, 0, GS_XYZ2, 0);
+	qw((unsigned)XY(160, 448), 0, GS_XYZ2, 0);
+	qw(0xFF303030u, 0x3f800000u, GS_RGBAQ, 0);
+	qw((unsigned)XY(160, 0), 0, GS_XYZ2, 0);
+	qw((unsigned)XY(640, 448), 0, GS_XYZ2, 0);
+	qw(0xFF604020u, 0x3f800000u, GS_RGBAQ, 0);
+	qw((unsigned)XY(40, 100), 0, GS_XYZ2, 0);
+	qw((unsigned)XY(600, 201), 0, GS_XYZ2, 0);
+	s_qw[0][0] = (s_qw_count - 1) | 0x8000u;
+	kick(0, s_qw_count, 0);
+	draw = s_qw_count;
+	qw(0x8000u, 0x10000000u, 0xEu, 0);
+	qw(10u << 16, 0, GS_FRAME_1, 0);
+	qw((10u << 14) | (10u << 26) | (1u << 30), 2u | (1u << 2) | (1u << 3), GS_TEX0_1, 0);
+	qw(1u << 5, 0, GS_TEX1_1, 0);
+	qw(0, 0, GS_CLAMP_1, 0);
+	qw(2, 0, GS_SCANMSK, 0);
+	qw(6 | 0x10 | 0x100, 0, GS_PRIM, 0);
+	s_bump_qw = s_qw_count;
+	qw(0x10808080u, 0x3f800000u, GS_RGBAQ, 0);
+	for (i = 0; i < 10; i++)
+	{
+		qw(0x10808080u, 0x3f800000u, GS_RGBAQ, 0);
+		qw((unsigned)XY(i * 32 + 1, 0) + 0x00080008u, 0, GS_UV, 0);
+		qw((unsigned)XY(i * 32, 0), 0, GS_XYZ2, 0);
+		qw((unsigned)XY(i * 32 + 33, 448) + 0x00080008u, 0, GS_UV, 0);
+		qw((unsigned)XY(i * 32 + 32, 448), 0, GS_XYZ2, 0);
+	}
+	qw(3, 0, GS_SCANMSK, 0);
+	qw((unsigned)XY(0, 1) + 0x00080008u, 0, GS_UV, 0);
+	qw(0, 0, GS_XYZ2, 0);
+	qw((unsigned)XY(640, 449) + 0x00080008u, 0, GS_UV, 0);
+	qw((unsigned)XY(640, 448), 0, GS_XYZ2, 0);
+	qw(0, 0, GS_SCANMSK, 0);
+	s_qw[draw][0] = (s_qw_count - draw - 1) | 0x8000u;
+	rb = s_qw_count;
+	qw(4 | 0x8000u, 0x10000000u, 0xEu, 0);
+	qw(10u << 16, 0, GS_BITBLTBUF, 0);
+	qw(0, 0, GS_TRXPOS, 0);
+	qw(128u | (0u << 16), 16, GS_TRXREG, 0);
+	qw(1, 0, GS_TRXDIR, 0);
+	s_loop = 1;
+	s_loop_kick = s_kick_count;
+	kick(draw, rb - draw, 1);
+	kick(rb, s_qw_count - rb, 0);
+	readback(128 * 16 / 4);
+	s_run_frames    = 60;
+	s_expect_run[0] = 0xFF202020ul;
+}
+
 static const struct { const char* name; void (*build)(void); const char* scale; } s_cases[] = {
 	{ "aa1_small",       case_aa1_small,    "1" },
 	{ "stream_ct32",     case_stream_ct32,  "1" },
@@ -3717,6 +3802,8 @@ static const struct { const char* name; void (*build)(void); const char* scale; 
 	{ "depth_narrowed",  case_depth_narrowed, "1" },
 	{ "width_overwritten", case_width_overwritten, "1" },
 	{ "blur_in_place",   case_blur_in_place, "1" },
+	{ "fbfx_field_blur", case_fbfx_field_blur, "1" },
+	{ "fbfx_field_blur_2x", case_fbfx_field_blur, "2" },
 	{ "palette_engulfed", case_palette_engulfed, "1" },
 	{ "block_offset_read", case_block_offset_read, "1" },
 	{ "engulfed_alpha",  case_engulfed_alpha, "1" },
@@ -3895,10 +3982,22 @@ static int sl_write_bios(const char* path)
 			s_disp_dx | (s_disp_dy << 12) | (s_disp_magh << 23));
 		if (s_circuit2)
 		{
+			if (s_disp2_dby)
+				pc = sl_emit_store64(rom, pc, 8, 0x90, s_disp2_dby << 11, s_disp2_fbp | (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB2, DBY */
+			else
+			/* DBY 0, so this is the store the other cases already emit. */
 			pc = sl_emit_store64(rom, pc, 8, 0x90, 0, s_disp2_fbp | (s_disp_fbw << 9) | (s_disp_psm << 15)); /* DISPFB2 */
 			pc = sl_emit_store64(rom, pc, 8, 0xA0, 2559u | (s_disp_dh << 12), /* DISPLAY2        */
 				s_disp_dx | (s_disp_dy << 12) | (s_disp_magh << 23));
 		}
+	}
+	if (s_extwrite)
+	{
+		/* Feedback write from circuit 1's buffer. EXBW is the same
+		 * width the display uses; the window is the 640x448 raster. */
+		pc = sl_emit_store64(rom, pc, 8, 0xB0, 0, s_disp_fbw << 14);
+		pc = sl_emit_store64(rom, pc, 8, 0xC0, 639u | (447u << 12), 0);
+		pc = sl_emit_store64(rom, pc, 8, 0xD0, 0, 1);
 	}
 	/* Copy the quadwords: t3 = ROM source, t4 = RAM destination, t6 = words. */
 	pc = sl_emit(rom, pc, SL_LUI(11, 0xBFC0));
@@ -4406,6 +4505,44 @@ int main(int argc, char** argv)
 				s_cases[c].name, s_expect_run[i]);
 			return 5;
 		}
+	/* The GS block of a state taken now, before the core is shut down.
+	 * Only when asked: an ordinary run prints the picture line alone. */
+	{
+		const char* gs_req = getenv("SWDRAW_GS_HASH");
+		if (gs_req && gs_req[0])
+		{
+			size_t (*gs_block)(size_t*);
+			size_t size, off, len, i;
+			unsigned char* p;
+			unsigned long gh;
+			gs_block = (size_t (*)(size_t*))sl_sym(h, "ps2_audit_gs_block");
+			if (!gs_block)
+			{
+				fprintf(stderr, "swdraw: core is missing ps2_audit_gs_block\n");
+				return 2;
+			}
+			size = serialize_size();
+			p = size ? (unsigned char*)malloc(size) : NULL;
+			if (!p || !serialize(p, size))
+			{
+				free(p);
+				fprintf(stderr, "swdraw: %s: no state at the end\n", s_cases[c].name);
+				return 8;
+			}
+			off = gs_block(&len);
+			if (len == 0 || off > size || len > size - off)
+			{
+				free(p);
+				fprintf(stderr, "swdraw: %s: GS block is not in the state\n", s_cases[c].name);
+				return 8;
+			}
+			gh = 2166136261UL;
+			for (i = 0; i < len; i++)
+				gh = ((gh ^ p[off + i]) * 16777619UL) & 0xffffffffUL;
+			free(p);
+			printf("swdraw-crt: %s gs %08lx\n", s_cases[c].name, gh);
+		}
+	}
 	unload_game();
 	deinit_fn();
 
@@ -4418,6 +4555,16 @@ int main(int argc, char** argv)
 	/* The count is the pictures asked for. A null stand-in is not one of
 	 * them, so a late vsync does not move the count or the hash. A
 	 * display that was never set up has only the stand-ins. */
+	{
+		const char* crt = getenv("SWDRAW_CRT");
+		/* The picture compare keeps lines that start with "swdraw:". */
+		if (crt && !strcmp(crt, "enabled"))
+		{
+			printf("swdraw-crt: %s ok, %u frames, last %08lx\n", s_cases[c].name,
+				s_display_off ? s_frames : s_drawn, s_hash);
+			return 0;
+		}
+	}
 	printf("swdraw: %s ok, %u frames, last %08lx\n", s_cases[c].name,
 		s_display_off ? s_frames : s_drawn, s_hash);
 	return 0;

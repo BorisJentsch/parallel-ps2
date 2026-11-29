@@ -3305,6 +3305,20 @@ size_t retro_serialize_size(void)
 	return size;
 }
 
+/* Offset and length of the GS block in the last state this session
+ * wrote. Same kind of test export as ps2_audit_*. Zero until a state
+ * has been written. */
+static size_t s_gs_block_off;
+static size_t s_gs_block_len;
+
+PS2_AUDIT_EXPORT
+size_t ps2_audit_gs_block(size_t* len)
+{
+	if (len)
+		*len = s_gs_block_len;
+	return s_gs_block_off;
+}
+
 /* Writes the whole machine into dst, size bytes, the size
  * retro_serialize_size() gives: the emulator's blocks from the start,
  * the extension block (state_ext.h) in the last bytes with the USB block
@@ -3364,6 +3378,8 @@ static bool state_write(void* dst, size_t size)
 
 	if (!SaveState_IsOkay(saveme))
 		return false;
+	s_gs_block_len = (size_t)fP.size;
+	s_gs_block_off = (size_t)saveme->idx - s_gs_block_len;
 	memset((u8 *)dst + saveme->idx, 0, size - ext - usb - fw - (size_t)saveme->idx);
 	FWStateWrite((u8 *)dst + size - ext - usb - fw);
 	USBStateWrite((u8 *)dst + size - ext - usb);
